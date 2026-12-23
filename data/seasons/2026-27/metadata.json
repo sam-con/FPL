@@ -1,0 +1,9 @@
+{
+  "season": "2026-27",
+  "source": "FPL public JSON",
+  "updated_at": "2026-12-23T23:49:32.278524+00:00",
+  "completed_fixtures": 160,
+  "player_match_rows": 10636,
+  "warnings": [],
+  "xg_method": "Sum of FPL player expected_goals per fixture/team; official fixture scores"
+}
