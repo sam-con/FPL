@@ -1,0 +1,62 @@
+name: Refresh FPL data
+on:
+  schedule:
+    # Even during match weeks no new match => just two light endpoint requests.
+    - cron: '23 7,19 * * *'
+  workflow_dispatch:
+    inputs:
+      full_backfill:
+        description: "Force refresh all completed fixture data (slower)"
+        required: false
+        type: boolean
+        default: false
+      historical_season:
+        description: "Optional completed season to import (e.g. 2025-26)"
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: write
+concurrency:
+  group: fpl-data-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-data.txt
+      - name: Install data dependencies
+        run: python -m pip install -r requirements-data.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Refresh current season
+        env:
+          FORCE: ${{ inputs.full_backfill }}
+        run: |
+          if [ "$FORCE" = "true" ]; then
+            python -m scripts.refresh_data --force
+          else
+            python -m scripts.refresh_data
+          fi
+      - name: Import optional historical season
+        env:
+          SEASON: ${{ inputs.historical_season }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.historical_season != '' }}
+        run: python -m scripts.import_history --season "$SEASON"
+      - name: Commit validated tables
+        run: |
+          git config user.name "fpl-data-bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh validated FPL data"
+            git push
+          else
+            echo "No changes"
+          fi
