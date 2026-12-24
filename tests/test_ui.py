@@ -15,7 +15,7 @@ class UISmoke(unittest.TestCase):
             self.assertFalse(a.exception,[x.message for x in a.exception])
             self.assertFalse(a.error,[x.value for x in a.error])
         check()
-        for page in ("Team ratings","Gameweek projections","Data explorer","Model lab","Fixture explorer"):
+        for page in ("Team ratings","Gameweek projections","Data explorer","Model lab","Player projections","Player model lab","Fixture explorer"):
             next(x for x in a.radio if x.label=="Navigate").set_value(page).run(timeout=45)
             check()
         next(x for x in a.selectbox if x.label=="Metric").set_value("Clean sheet odds").run()
