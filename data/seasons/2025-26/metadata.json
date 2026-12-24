@@ -1,0 +1,9 @@
+{
+  "season": "2025-26",
+  "source": "Vaastav archive",
+  "updated_at": "2026-12-24T00:29:07.212451+00:00",
+  "completed_fixtures": 380,
+  "player_match_rows": 29747,
+  "warnings": [],
+  "xg_method": "Sum of archived FPL player expected_goals per fixture/team; fixture scores"
+}
