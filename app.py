@@ -490,7 +490,7 @@ def main():
     except Exception as exc:
         st.error(f"Dataset could not be loaded: {exc}");st.stop()
     st.sidebar.caption(f"Source: {meta.get('source')}\n\nUpdated: {meta.get('updated_at')}")
-    page=st.sidebar.radio("Navigate",["Fixture explorer","Player projections","Team ratings","Gameweek projections","Model lab","Player model lab","Data explorer"])
+    page=st.sidebar.radio("Navigate",["Fixture explorer","Player projections","Squad optimizer","Team ratings","Gameweek projections","Model lab","Player model lab","Data explorer"])
     s=settings_from_sidebar();odds=odds_source()
     if page=="Data explorer":
         data_explorer(d,meta,odds);return
@@ -503,6 +503,9 @@ def main():
         r,b=ratings_cached(d["matches"],d["teams"],s)
         if page=="Fixture explorer":fixture_explorer(d,selected,s,r,b)
         elif page=="Player projections":render_player_projections(d,selected,r,b,get_previous_data(selected,d))
+        elif page=="Squad optimizer":
+            from fpl.squad_optimizer import render_squad_optimizer
+            render_squad_optimizer(d,selected,r,b,get_previous_data(selected,d),s,meta.get("updated_at"))
         elif page=="Team ratings":team_ratings(d,s,r,b)
         elif page=="Gameweek projections":gw_view(d,selected,s,odds)
         else: model_lab(s,selected,available,odds)
