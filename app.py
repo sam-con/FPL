@@ -10,6 +10,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from fpl.data import DATA,demo_data,load_season,seasons,load_odds
+from fpl.player_points import render_player_projections
 from fpl.model import (Settings,load_settings,fit_strengths,project,rolling_backtest,eligible_history,
                        attach_odds,evaluate,split_batches,tuning_candidates)
 
@@ -464,7 +465,7 @@ def data_explorer(d,meta,odds):
 def main():
     available=seasons()
     st.sidebar.title("FPL Projection Lab")
-    st.sidebar.caption("Fixture intelligence • team strengths")
+    st.sidebar.caption("Fixture intelligence • team and player projections")
     opts=list(reversed(available))+["DEMO"]
     selected=st.sidebar.selectbox("Dataset",opts,format_func=lambda x:"Synthetic demo (not real data)" if x=="DEMO" else x)
     if not available:
@@ -476,7 +477,7 @@ def main():
     except Exception as exc:
         st.error(f"Dataset could not be loaded: {exc}");st.stop()
     st.sidebar.caption(f"Source: {meta.get('source')}\n\nUpdated: {meta.get('updated_at')}")
-    page=st.sidebar.radio("Navigate",["Fixture explorer","Team ratings","Gameweek projections","Model lab","Data explorer"])
+    page=st.sidebar.radio("Navigate",["Fixture explorer","Player projections","Team ratings","Gameweek projections","Model lab","Data explorer"])
     s=settings_from_sidebar();odds=odds_source()
     if page=="Data explorer":
         data_explorer(d,meta,odds);return
@@ -486,12 +487,13 @@ def main():
     try:
         r,b=ratings_cached(d["matches"],d["teams"],s)
         if page=="Fixture explorer":fixture_explorer(d,selected,s,r,b)
+        elif page=="Player projections":render_player_projections(d,selected,r,b)
         elif page=="Team ratings":team_ratings(d,s,r,b)
         elif page=="Gameweek projections":gw_view(d,selected,s,odds)
         else: model_lab(s,selected,available,odds)
     except Exception as exc:
         st.error(f"Unable to calculate this view: {exc}")
     st.sidebar.divider()
-    st.sidebar.caption("Player match stats are collected now; individual expected-points modeling is deliberately not implemented.")
+    st.sidebar.caption("Player projections are conditional on appearances; no minutes or availability forecast.")
 
 if __name__=="__main__": main()
