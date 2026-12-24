@@ -55,13 +55,15 @@ def remaining_fixtures(fixtures, now=None):
 
 
 def prepare_pool(rates, forecasts, teams, gws, *, min_apps=3, min_recent=3,
-                 hide_unavailable=True, exclude_doubtful=False):
+                 hide_unavailable=True, exclude_doubtful=False, required_ids=()):
     """One row per player; sum doubles, zero real blanks, reject unknown xP.
 
     forecasts is the existing per-player/per-fixture projection table, so
     manual exclusions, user overrides, saves and defcon are already applied.
     Missing xP for any scheduled fixture excludes that player rather than
     allowing an unknown projection to masquerade as a zero-point blank.
+    Explicitly required players bypass appearance/availability screens, but
+    must still have valid squad metadata and fixture projections.
     """
     gws=list(gws)
     pool=rates.copy()
@@ -69,12 +71,13 @@ def prepare_pool(rates, forecasts, teams, gws, *, min_apps=3, min_recent=3,
     if pool.player_id.duplicated().any():
         raise ValueError("Duplicate player IDs in projected player rates.")
     pool=pool.merge(teams[["team_id","team_code"]],on="team_id",how="inner",validate="many_to_one")
+    eligible=pool.appearances.ge(min_apps) & pool.recent_apps.ge(min_recent)
+    if hide_unavailable: eligible &= ~pool.unavailable.astype(bool)
+    if exclude_doubtful:
+        eligible &= ~pool.status.eq("d") & ~pool.chance_next.lt(100)
     pool=pool.loc[pool.pos.isin(POSITIONS) &
                   pd.to_numeric(pool.price,errors="coerce").gt(0) &
-                  pool.appearances.ge(min_apps) & pool.recent_apps.ge(min_recent)].copy()
-    if hide_unavailable: pool=pool.loc[~pool.unavailable.astype(bool)].copy()
-    if exclude_doubtful:
-        pool=pool.loc[~pool.status.eq("d") & ~pool.chance_next.lt(100)].copy()
+                  (eligible | pool.player_id.isin(required_ids))].copy()
     if forecasts.empty or pool.empty: return pool.iloc[0:0]
     f=forecasts.loc[forecasts.gameweek.isin(gws)].copy()
     if f.empty: return pool.iloc[0:0]
@@ -150,15 +153,15 @@ def _weekly_lineups(squad,gws):
     return pd.DataFrame(weekly),pd.DataFrame(lineups)
 
 
-def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit):
-    """Maximize reserve depth conditional on keeping every original starter.
+def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit,required_ids=()):
+    """Maximize reserve depth while keeping every starter and required player.
 
     This is a small secondary MILP only when a slot was never used. It cannot
     lower the primary objective: all players in every original XI remain.
     It is not a probabilistic autosub model or a second global objective.
     """
     if time_limit<=.05: return squad
-    used=set(lineups.loc[lineups.starter,"player_id"])
+    used=set(lineups.loc[lineups.starter,"player_id"]) | set(required_ids)
     fixed=squad.loc[squad.player_id.isin(used)].copy()
     if len(fixed)==15: return squad
     candidates=pool.loc[~pool.player_id.isin(used)].copy()
@@ -186,7 +189,8 @@ def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit):
     return candidate if new>=old-1e-9 else squad
 
 
-def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.):
+def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
+                   required_ids=(),excluded_ids=()):
     """Maximize summed weekly XI xP + weekly captain, with fixed 15-player squad.
 
     x[i] binary: squad membership; y[w,i], c[w,i] continuous in [0,1],
@@ -195,6 +199,7 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.):
     squad score and the highest-scoring squad player belongs to an optimal XI.
     Thus a feasible x can be evaluated exactly by enumerating formations,
     even if the continuous solution has tied fractional y/c values.
+    Required/excluded IDs are hard constraints on squad membership.
     """
     t0=perf_counter()
     gws=tuple(int(w) for w in gws)
@@ -203,21 +208,38 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.):
     if not np.isfinite(budget) or budget<=0: raise ValueError("Budget must be positive.")
     if not np.isfinite(time_limit) or time_limit<=0: raise ValueError("Search time must be positive.")
     if not np.isfinite(relative_gap) or not 0<=relative_gap<1: raise ValueError("Invalid relative gap.")
+    required_ids,excluded_ids=set(required_ids),set(excluded_ids)
+    if required_ids & excluded_ids:
+        raise ValueError("A player cannot be both required and excluded.")
     fields=[f"GW{w}" for w in gws]
     required={"player_id","player","pos","team_code","price",*fields}
     if not required<=set(pool.columns): raise ValueError("No usable candidate projections for the selected window.")
     p=pool.copy().reset_index(drop=True)
     if p.player_id.duplicated().any(): raise ValueError("Player IDs must be unique.")
+    # Remove exclusions before both solves; the bench improvement cannot
+    # reintroduce any of them.
+    p=p.loc[~p.player_id.isin(excluded_ids)].reset_index(drop=True)
     vals=p[fields].apply(pd.to_numeric,errors="coerce").to_numpy(float)
     prices=pd.to_numeric(p.price,errors="coerce").to_numpy(float)
     valid=np.isfinite(vals).all(axis=1)&np.isfinite(prices)&(prices>0)&p.pos.isin(POSITIONS).to_numpy()&p.team_code.notna().to_numpy()
     p=p.loc[valid].reset_index(drop=True); vals=vals[valid]; prices=prices[valid]
     p["price"]=prices
     p[fields]=vals
+    missing=required_ids-set(p.player_id)
+    if missing:
+        raise ValueError("Required players lack eligible projections: "+", ".join(map(str,sorted(missing)))+".")
+    locked=p.loc[p.player_id.isin(required_ids)]
+    for pos,need in POSITIONS.items():
+        if locked.pos.eq(pos).sum()>need:
+            raise ValueError(f"Too many required {pos} players (maximum {need}).")
+    if locked.team_code.value_counts().gt(3).any():
+        raise ValueError("Too many required players from one club (maximum 3).")
     if not np.allclose(prices*10,np.rint(prices*10),atol=1e-6,rtol=0):
         raise ValueError("FPL prices must use £0.1m increments.")
     units=np.rint(prices*10).astype(int)
     budget_units=int(math.floor(float(budget)*10+1e-7))
+    if units[p.player_id.isin(required_ids).to_numpy()].sum()>budget_units:
+        raise ValueError("Required players alone exceed the budget.")
     for pos,need in POSITIONS.items():
         if p.pos.eq(pos).sum()<need:
             raise ValueError(f"Not enough eligible {pos} players (need {need}). Lower the appearance filters or include flagged players.")
@@ -241,24 +263,30 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.):
         for pos in POSITIONS: add(y[p.pos.eq(pos)],1,MIN_START[pos],MAX_START[pos])
     mat=coo_matrix((av,(ri,ci)),shape=(len(lower),width)).tocsc()
     integ=np.zeros(width,dtype=np.uint8); integ[:n]=1
-    sol=milp(-profit,integrality=integ,bounds=Bounds(np.zeros(width),np.ones(width)),
+    lower_bounds=np.zeros(width)
+    lower_bounds[ix[p.player_id.isin(required_ids)]]=1.
+    sol=milp(-profit,integrality=integ,bounds=Bounds(lower_bounds,np.ones(width)),
              constraints=LinearConstraint(mat,np.asarray(lower,float),np.asarray(upper,float)),
              options={"time_limit":float(time_limit),"mip_rel_gap":float(relative_gap)})
     if sol.x is None:
         if sol.status==2:
-            raise ValueError("No legal squad fits this budget and the current filters. Increase the budget or relax the filters.")
+            raise ValueError("No legal squad fits this budget, eligibility filters and player constraints. Increase the budget or relax the filters or player constraints.")
         raise RuntimeError(f"No feasible squad found. Try more search time or relax the filters. ({sol.message})")
     squad=p.loc[np.asarray(sol.x[:n])>.5].copy()
-    if not _valid_squad(squad,budget_units): raise RuntimeError("Solver returned an invalid squad; no result displayed.")
+    if not _valid_squad(squad,budget_units) or not required_ids<=set(squad.player_id):
+        raise RuntimeError("Solver returned an invalid squad; no result displayed.")
     # Independently reconstruct and verify the actual scoring lineups, rather
     # than showing fractional decisions on the solver's relaxed auxiliaries.
     weekly,lineups=_weekly_lineups(squad,gws)
     # Spend any remaining search time on improving players never selected.
     # Existing XI members are locked, so the primary objective cannot worsen.
-    improved=_improve_unused_bench(p,squad,lineups,gws,budget_units,time_limit-(perf_counter()-t0))
+    improved=_improve_unused_bench(p,squad,lineups,gws,budget_units,time_limit-(perf_counter()-t0),required_ids)
     iw,il=_weekly_lineups(improved,gws)
     if float(iw.total_xp.sum())>=float(weekly.total_xp.sum())-1e-8:
         squad,weekly,lineups=improved,iw,il
+    selected=set(squad.player_id)
+    if not required_ids<=selected or selected & excluded_ids:
+        raise RuntimeError("Solver returned a squad violating player constraints; no result displayed.")
     totals=lineups.groupby("player_id").agg(starts=("starter","sum"),captaincies=("captain","sum"),counted_xp=("counted_xp","sum"))
     squad=squad.join(totals,on="player_id")
     squad["all_fixture_xp"]=squad[fields].sum(axis=1)
@@ -328,6 +356,38 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
         min_apps=int(st.number_input("Minimum historical appearances",0,38,3,1,key="opt_min_apps"))
         min_recent=int(st.number_input("Minimum appearances in last five club matches",0,5,3,1,key="opt_min_recent"))
         seconds=st.select_slider("Maximum solver time (seconds)",options=[10,20,30,60,90],value=30,key="opt_time")
+    # Use current-season IDs, not display names: different players can share
+    # a surname and IDs may refer to different players in different seasons.
+    roster=d["players"].merge(d["teams"][["team_id","team_code"]],on="team_id",
+                              how="inner",validate="many_to_one")
+    roster=roster.loc[roster.position.isin([1,2,3,4]) &
+                      pd.to_numeric(roster.price,errors="coerce").gt(0)]
+    pos_names={1:"GK",2:"DEF",3:"MID",4:"FWD"}
+    labels={int(r.player_id):f"{r.web_name or r.name} · {r.team_code} · {pos_names[r.position]} · £{float(r.price):.1f}m"
+            for r in roster.itertuples()}
+    # Make otherwise identical labels unambiguous.
+    duplicates=set(pd.Series(list(labels.values()),dtype=str).loc[lambda s:s.duplicated(False)])
+    labels={pid:f"{label} · ID {pid}" if label in duplicates else label for pid,label in labels.items()}
+    player_options=sorted(labels,key=lambda pid:(labels[pid].casefold(),pid))
+    required_key=f"opt_required_{season}"
+    excluded_key=f"opt_excluded_{season}"
+    with st.expander("Required / excluded players",expanded=True):
+        for key in (required_key,excluded_key):
+            old=st.session_state.get(key,[])
+            valid=[pid for pid in old if pid in labels]
+            if len(valid)!=len(old):
+                st.session_state[key]=valid
+                st.warning("A previously constrained player is no longer on the current roster. Review your selections.")
+        required=st.multiselect("Require in 15-man squad",player_options,format_func=labels.get,
+                                key=required_key,help="These players must be owned, but the optimizer can bench them in any week.")
+        excluded=st.multiselect("Exclude from squad",player_options,format_func=labels.get,
+                                key=excluded_key,help="These players cannot appear anywhere in the optimized squad.")
+        st.caption("Required players bypass the appearance and availability filters, but still need valid projections. All squad, club and budget rules still apply.")
+    required=tuple(sorted(required))
+    excluded=tuple(sorted(excluded))
+    if set(required)&set(excluded):
+        st.error("Remove these players from one list: "+", ".join(labels[pid] for pid in sorted(set(required)&set(excluded))))
+        return
     scheduled=upcoming[upcoming.gameweek.isin(gws)]
     absent=[w for w in gws if w not in scheduled.gameweek.values]
     if absent:
@@ -337,7 +397,7 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
         st.info("There are no scheduled fixtures to optimize in this period."); return
     # Include all parameters that can affect a result. Clicking a weekly detail
     # selector is cheap; changing inputs never masquerades as a new solve.
-    fingerprint=(season,version,tuple(gws),budget,hide,doubt,min_apps,min_recent,seconds,
+    fingerprint=(season,version,tuple(gws),budget,hide,doubt,min_apps,min_recent,seconds,required,excluded,
                  repr(team_settings),repr(settings),repr(sorted(overrides.items())))
     if st.button("Optimize squad",type="primary",key="opt_run"):
         st.session_state.pop("opt_result",None)
@@ -349,8 +409,14 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
                 teams=project(scheduled,ratings,baseline,season)
                 forecasts=project_player_fixtures(eff,teams)
                 pool=prepare_pool(eff,forecasts,d["teams"],gws,min_apps=min_apps,min_recent=min_recent,
-                                  hide_unavailable=hide,exclude_doubtful=doubt)
-                result=optimize_squad(pool,gws,budget,time_limit=seconds)
+                                  hide_unavailable=hide,exclude_doubtful=doubt,required_ids=required)
+                missing=set(required)-set(pool.player_id)
+                if missing:
+                    raise ValueError("Required player(s) have no valid projection for this window: "+
+                                     ", ".join(labels[pid] for pid in sorted(missing))+
+                                     ". Review their history or manual overrides on Player projections.")
+                result=optimize_squad(pool,gws,budget,time_limit=seconds,
+                                      required_ids=required,excluded_ids=excluded)
                 fixture_labels=(teams.assign(label=teams.opponent_code+" ("+teams.venue+")")
                                 .sort_values("kickoff_time").groupby(["team_code","gameweek"]).label
                                 .agg(" / ".join).to_dict())
@@ -368,6 +434,10 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
         st.success(res.status)
     gap_text=f" · remaining gap ≤ {max(0,res.upper_bound-res.total_xp):.3f} xP ({res.gap:.2%})" if np.isfinite(res.gap) else " · no optimality bound available"
     st.caption(f"{res.candidate_count} eligible candidates · {res.seconds:.1f}s search{gap_text}")
+    if required:
+        st.caption("Required: "+", ".join(labels[pid] for pid in required))
+    if excluded:
+        st.caption("Excluded: "+", ".join(labels[pid] for pid in excluded))
     a,b,c,dcol=st.columns(4)
     a.metric("Total xP (incl. C)",f"{res.total_xp:.1f}")
     b.metric("xP / GW",f"{res.total_xp/len(gws):.1f}")
