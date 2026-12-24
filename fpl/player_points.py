@@ -1,10 +1,8 @@
-"""Appearance-conditional FPL points, using existing team projections.
-
-No predicted minutes, projected lineup or squad selection. All player rates use
-completed appearances, including cameos but excluding zero-minute fixtures.
-"""
+"""Appearance-conditional FPL points and transparent player parameters."""
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import io
+import json
 import numpy as np
 import pandas as pd
 
@@ -17,94 +15,231 @@ POSITION = {1: "GK", 2: "DEF", 3: "MID", 4: "FWD", "1": "GK", "2": "DEF",
 GOAL_POINTS = {"GK": 10, "DEF": 6, "MID": 5, "FWD": 4}
 CS_POINTS = {"GK": 4, "DEF": 4, "MID": 1, "FWD": 0}
 DEFCON_THRESHOLD = {"DEF": 10, "MID": 12, "FWD": 12}
-# Bounds are validation limits for manual inputs, not fitted parameters.
+STATUS = {"a": "Available", "d": "Doubtful", "i": "Injured", "s": "Suspended",
+          "u": "Unavailable", "n": "Not available"}
 PARAMS = {
     "goal_points_per_team_goal": ("Goal + assist points per team goal", 0., 20.),
     "p60": ("60+ minutes per appearance", 0., 1.),
     "defcon_rate": ("Defcon qualification rate", 0., 1.),
     "concession_rate": ("Points deducted per team goal conceded", 0., 1.),
-    "other_per_app": ("Other points per appearance", -20., 30.),
+    "save_points_per_xga": ("Save points per team expected goal conceded", 0., 20.),
+    # Retain the old meaning for existing manual overrides. Baseline GK saves
+    # are subtracted before the separately projected saves component is added.
+    "other_per_app": ("Other points per appearance (includes baseline GK saves)", -20., 30.),
 }
-OVERRIDE_COLS = ["season", "player_id", *PARAMS]
-COMPONENTS = ["appearance_xp", "attack_xp", "cs_xp", "defcon_xp", "conceded_xp", "other_xp"]
+OVERRIDE_COLS = ["season", "player_id", *PARAMS, "excluded_gameweeks"]
+COMPONENTS = ["appearance_xp", "attack_xp", "cs_xp", "defcon_xp", "conceded_xp", "save_xp", "other_xp"]
 LABELS = {"appearance_xp":"Appearance", "attack_xp":"Goals + assists", "cs_xp":"Clean sheets",
-          "defcon_xp":"Defcon", "conceded_xp":"Concessions", "other_xp":"Other", "xp":"Total xP"}
+          "defcon_xp":"Defcon", "conceded_xp":"Concessions", "save_xp":"Saves",
+          "other_xp":"Other", "xp":"Total xP"}
+FIELDS = ["n","m","sixty","gf","ga","att","xatt","txg","txga","hit","pen","other","savepts","save_n","total_points"]
 
+@dataclass(frozen=True)
+class PlayerSettings:
+    xg_weight: float = .75
+    previous_weight: float = .50
+    prior_matches: float = 5.
+    save_weight: float = 1.
 
-def build_player_rates(players, player_matches, matches, prior=5.):
-    """Current-season roster and appearance-based empirical rates.
+    def __post_init__(self):
+        for key in ("xg_weight","previous_weight","save_weight"):
+            val = getattr(self,key)
+            if not np.isfinite(val) or not 0 <= val <= 1:
+                raise ValueError(f"Invalid player setting {key}.")
+        if not np.isfinite(self.prior_matches) or self.prior_matches < 0:
+            raise ValueError("Player prior must be non-negative.")
 
-    Goal/assist and concession exposure priors mirror the backtests (five
-    positional full-90 equivalents). Defcon and other points use five
-    positional appearance equivalents. P60 is the actual appearance fraction.
-    """
+    def dict(self):
+        return asdict(self)
+
+def load_player_settings(path=None):
+    path = Path(path) if path else Path(DATA).parent/"player_model_settings.json"
+    return PlayerSettings(**json.loads(path.read_text())) if path.exists() else PlayerSettings()
+
+def preceding_season(season):
+    try:
+        start=int(str(season).split("-")[0])-1
+        return f"{start}-{str(start+1)[-2:]}"
+    except (ValueError, TypeError):
+        return None
+
+def _base(players):
     if players.empty:
-        return pd.DataFrame()
-    if prior < 0:
-        raise ValueError("Prior must be non-negative.")
-    base = players.copy().drop_duplicates("player_id")
-    base["pos"] = base.position.map(POSITION)
-    base = base[base.pos.notna()].copy()
-    for c in ("name", "web_name", "price", "status"):
-        if c not in base:
-            base[c] = np.nan
-    base["player"] = base.web_name.fillna(base.name).fillna(base.player_id.astype(str))
-    base = base[["player_id", "team_id", "player", "name", "pos", "price", "status"]]
-    need = ["minutes","goals_scored","assists","clean_sheets","goals_conceded","total_points"]
-    missing = set(need + ["fixture_id", "player_id", "team_id"]) - set(player_matches)
-    if missing:
-        raise ValueError(f"Player history missing fields: {sorted(missing)}")
-    f = matches[["fixture_id","home_team_id","away_team_id","home_goals","away_goals"]]
+        return pd.DataFrame(columns=["player_id","player_code","team_id","player","name","pos","price","status","news","chance_next"])
+    base=players.copy().drop_duplicates("player_id")
+    base["pos"]=base.position.map(POSITION)
+    base=base[base.pos.notna()].copy()
+    for c in ("name","web_name","price","status","news","player_code"):
+        if c not in base: base[c]=np.nan
+    base["player"]=base.web_name.fillna(base.name).fillna(base.player_id.astype(str))
+    def chance(raw):
+        try: return json.loads(raw).get("chance_of_playing_next_round")
+        except (TypeError, ValueError, AttributeError): return None
+    base["chance_next"]=pd.to_numeric(base.get("raw_json",pd.Series(None,index=base.index)).map(chance),errors="coerce")
+    base["news"]=base.news.fillna("")
+    base["player_code"]=pd.to_numeric(base.player_code,errors="coerce")
+    return base[["player_id","player_code","team_id","player","name","pos","price","status","news","chance_next"]]
+
+def scoring_history(players, player_matches, matches):
+    """Realized point components, no extrapolation. No zero-minute observations.
+
+    Team exposures use the club actually represented in each historical fixture.
+    The xG/xA calibration is done later, solely on the eligible training rows.
+    """
+    base=_base(players)
+    need=["minutes","goals_scored","assists","clean_sheets","goals_conceded","total_points"]
+    missing=set(need+["fixture_id","player_id","team_id"])-set(player_matches)
+    if missing: raise ValueError(f"Player history missing fields: {sorted(missing)}")
+    f=matches.copy()
+    for k in ("home_xg","away_xg","gameweek","kickoff_time"):
+        if k not in f: f[k]=np.nan
+    f=f[["fixture_id","home_team_id","away_team_id","home_goals","away_goals","home_xg","away_xg","gameweek","kickoff_time"]]
     if f.fixture_id.duplicated().any() or player_matches.duplicated(["fixture_id","player_id"]).any():
         raise ValueError("Duplicate fixture/player rows. Refresh validated data first.")
-    h = player_matches.merge(f, on="fixture_id", how="inner", validate="many_to_one")
-    h = h.merge(base[["player_id","pos"]], on="player_id", how="inner", validate="many_to_one")
-    for key in need:
-        h[key] = pd.to_numeric(h[key], errors="coerce")
-    for key in ("defensive_contribution","clearances_blocks_interceptions","tackles","recoveries"):
-        h[key] = pd.to_numeric(h.get(key, pd.Series(np.nan,index=h.index)), errors="coerce")
-    h = h[h.minutes.gt(0)].copy()
-    # Derive count only if official aggregate is not available.
-    derived = h.clearances_blocks_interceptions + h.tackles + np.where(h.pos.eq("DEF"), 0, h.recoveries)
-    h["dc"] = h.defensive_contribution.fillna(pd.Series(derived,index=h.index))
-    h.loc[h.pos.eq("GK"), "dc"] = 0.
-    n_before = len(h)
-    # A row with incomplete scoring cannot safely be split into components.
-    h = h.dropna(subset=[*need,"dc","home_goals","away_goals"])
-    h = h[h.team_id.eq(h.home_team_id) | h.team_id.eq(h.away_team_id)].copy()
-    skipped = n_before - len(h)
-    h["gf"] = np.where(h.team_id.eq(h.home_team_id),h.home_goals,h.away_goals)
-    h["ga"] = np.where(h.team_id.eq(h.home_team_id),h.away_goals,h.home_goals)
-    h["n"] = 1.
-    h["m"] = h.minutes.clip(0,90)/90
-    h["sixty"] = h.minutes.ge(60).astype(float)
-    h["att"] = h.goals_scored*h.pos.map(GOAL_POINTS)+3*h.assists
-    h["cs"] = h.clean_sheets*h.pos.map(CS_POINTS)
-    h["hit"] = (h.dc >= h.pos.map(DEFCON_THRESHOLD).fillna(np.inf)).astype(float)
-    h["pen"] = np.where(h.pos.isin(["GK","DEF"]),np.floor(h.goals_conceded/2),0)
-    h["other"] = h.total_points - (1+h.sixty) - h.att - h.cs - 2*h.hit + h.pen
-    fields = ["n","m","sixty","gf","ga","att","hit","pen","other","total_points"]
-    totals = h.groupby("player_id")[fields].sum()
-    pos_totals = h.groupby("pos")[fields].sum()
-    z = base.merge(totals, left_on="player_id",right_index=True,how="left")
-    for k in fields:
-        z["pos_"+k] = z.pos.map(pos_totals[k])
-    def ratio(num, den, exposure):
-        a = z[num] + prior*z["pos_"+num]/z["pos_"+exposure]
-        b = z[den] + prior*z["pos_"+den]/z["pos_"+exposure]
-        return a.div(b.where(b.gt(0)))
-    z["goal_points_per_team_goal"] = ratio("att","gf","m")
-    z["p60"] = z.sixty/z.n
-    z["defcon_rate"] = ratio("hit","n","n")
-    z["concession_rate"] = ratio("pen","ga","m")
-    z["other_per_app"] = ratio("other","n","n")
-    z.loc[z.pos.eq("GK"),"defcon_rate"] = 0.
-    z.loc[~z.pos.isin(["GK","DEF"]),"concession_rate"] = 0.
-    z["appearances"] = z.n.fillna(0).astype(int)
-    z["historical_ppg"] = z.total_points/z.n
-    z.loc[z.appearances.eq(0),list(PARAMS)] = np.nan
-    result = z[[*base.columns,"appearances","historical_ppg",*PARAMS]].copy()
-    result.attrs["skipped_rows"] = skipped
+    h=player_matches.drop(columns=["gameweek","kickoff_time","raw_json"],errors="ignore").merge(f,on="fixture_id",how="inner",validate="many_to_one")
+    h=h.merge(base[["player_id","player_code","pos"]],on="player_id",how="inner",validate="many_to_one")
+    for key in need+["expected_goals","expected_assists","saves","defensive_contribution","clearances_blocks_interceptions","tackles","recoveries"]:
+        h[key]=pd.to_numeric(h.get(key,pd.Series(np.nan,index=h.index)),errors="coerce")
+    h=h[h.minutes.gt(0)].copy()
+    derived=h.clearances_blocks_interceptions+h.tackles+np.where(h.pos.eq("DEF"),0,h.recoveries)
+    h["dc"]=h.defensive_contribution.fillna(pd.Series(derived,index=h.index))
+    h.loc[h.pos.eq("GK"),"dc"]=0.
+    n_before=len(h)
+    h=h.dropna(subset=[*need,"dc","home_goals","away_goals"])
+    h=h[h.team_id.eq(h.home_team_id)|h.team_id.eq(h.away_team_id)].copy()
+    home=h.team_id.eq(h.home_team_id)
+    h["gf"]=np.where(home,h.home_goals,h.away_goals)
+    h["ga"]=np.where(home,h.away_goals,h.home_goals)
+    h["txg"]=np.where(home,h.home_xg,h.away_xg)
+    h["txga"]=np.where(home,h.away_xg,h.home_xg)
+    h["n"]=1.
+    h["m"]=h.minutes.clip(0,90)/90
+    h["sixty"]=h.minutes.ge(60).astype(float)
+    h["att"]=h.goals_scored*h.pos.map(GOAL_POINTS)+3*h.assists
+    h["cs"]=h.clean_sheets*h.pos.map(CS_POINTS)
+    h["hit"]=(h.dc>=h.pos.map(DEFCON_THRESHOLD).fillna(np.inf)).astype(float)
+    h["pen"]=np.where(h.pos.isin(["GK","DEF"]),np.floor(h.goals_conceded/2),0)
+    h["other"]=h.total_points-(1+h.sixty)-h.att-h.cs-2*h.hit+h.pen
+    # Preserve actual other points and separately count historical GK saves.
+    h["save_valid"]=h.pos.eq("GK") & h.saves.notna() & h.saves.ge(0) & h.txga.notna() & h.txga.ge(0)
+    h["savepts"]=np.where(h.save_valid,np.floor(h.saves.fillna(0)/3),0.)
+    h["save_n"]=h.save_valid.astype(float)
+    h["xg_valid"]=h[["expected_goals","expected_assists","txg"]].notna().all(axis=1)&h[["expected_goals","expected_assists","txg"]].ge(0).all(axis=1)
+    h.attrs["skipped_rows"]=n_before-len(h)
+    return h
+
+def calibrated_history(h):
+    """Convert Opta-style xA to historical FPL assists using position totals.
+
+    Paired actual/expected rows are required for the calibration. If expected
+    data is absent on one row, both numerator and denominator revert to actuals.
+    """
+    h=h.copy()
+    valid=h[h.xg_valid]
+    pa=valid.groupby("pos").agg(a=("assists","sum"),xa=("expected_assists","sum"))
+    factor=pa.a.div(pa.xa.where(pa.xa.gt(0))).fillna(1.)
+    h["xatt"]=h.expected_goals*h.pos.map(GOAL_POINTS)+3*h.expected_assists*h.pos.map(factor).fillna(1.)
+    h["xatt"]=h.xatt.where(h.xg_valid,h.att)
+    h["txg"]=h.txg.where(h.xg_valid,h.gf)
+    h["txga"]=h.txga.where(h.save_valid,0.)
+    return h
+
+def previous_player_totals(previous):
+    """Only stable FPL player codes, same position, at least five appearances."""
+    if not previous or previous["players"].empty: return pd.DataFrame()
+    h=calibrated_history(scoring_history(previous["players"],previous["player_matches"],previous["matches"]))
+    h=h[h.player_code.gt(0)]
+    # Exclude a code reused by multiple IDs (temporary/ambiguous mappings).
+    valid=h.groupby("player_code").player_id.nunique()
+    h=h[h.player_code.isin(valid[valid.eq(1)].index)]
+    totals=h.groupby(["player_code","pos"])[FIELDS].sum()
+    return totals[totals.n.ge(5)&totals.m.gt(0)].reset_index()
+
+def _recent_form(base, player_matches, matches):
+    """Count appearances in current club's latest five completed fixtures."""
+    pm=player_matches[["player_id","fixture_id","minutes","team_id"]].copy()
+    pm=pm[pd.to_numeric(pm.minutes,errors="coerce").gt(0)]
+    f=matches.copy()
+    if "kickoff_time" not in f: f["kickoff_time"]=pd.NaT
+    if "gameweek" not in f: f["gameweek"]=np.nan
+    f["kickoff_time"]=pd.to_datetime(f.kickoff_time,utc=True,errors="coerce")
+    f=f.sort_values(["kickoff_time","fixture_id"],na_position="first")
+    latest={}
+    for team in base.team_id.unique():
+        latest[team]=set(f.loc[f.home_team_id.eq(team)|f.away_team_id.eq(team),"fixture_id"].tail(5))
+    lookup={pid:set(rows.fixture_id) for pid,rows in pm.groupby("player_id")}
+    appearances=[len(lookup.get(pid,set())&latest.get(team,set())) for pid,team in zip(base.player_id,base.team_id)]
+    count=[len(latest.get(team,set())) for team in base.team_id]
+    played=pm.merge(f[["fixture_id","gameweek","kickoff_time"]],on="fixture_id",how="inner")
+    last=played.sort_values(["kickoff_time","fixture_id"],na_position="first").drop_duplicates("player_id",keep="last").set_index("player_id")
+    return pd.DataFrame({"player_id":base.player_id,"recent_apps":appearances,"recent_fixtures":count,
+                         "last_app_gw":base.player_id.map(last.gameweek),
+                         "last_app_date":base.player_id.map(last.kickoff_time)})
+
+def rate_table(base, h, settings, previous_totals=None):
+    """Estimate regularized rates from a pre-calibrated eligible history."""
+    totals=h.groupby("player_id")[FIELDS].sum()
+    pos_totals=h.groupby("pos")[FIELDS].sum()
+    z=base.merge(totals,left_on="player_id",right_index=True,how="left")
+    for k in FIELDS: z["pos_"+k]=z.pos.map(pos_totals[k])
+    z["previous_apps"]=0
+    prior=settings.prior_matches
+    prev=previous_totals
+    if prev is not None and not prev.empty:
+        cols=["player_code","pos","n","m","att","xatt","gf","txg"]
+        z=z.merge(prev[cols].rename(columns={k:"old_"+k for k in cols[2:]}),
+                  on=["player_code","pos"],how="left",validate="many_to_one")
+        z["previous_apps"]=z.old_n.fillna(0).astype(int)
+    def div(a,b): return a.div(b.where(b.gt(0)))
+    def pos_rate(num,den): return div(z["pos_"+num],z["pos_"+den])
+    def ratio(num,den,exposure):
+        a=z[num]+prior*pos_rate(num,exposure)
+        b=z[den]+prior*pos_rate(den,exposure)
+        return div(a,b)
+    def attack_prior(key):
+        pos=pos_rate(key,"m")
+        if "old_"+key not in z: return pos
+        old=div(z["old_"+key],z.old_m).fillna(pos)
+        return (1-settings.previous_weight)*pos+settings.previous_weight*old
+    w=settings.xg_weight
+    num=(1-w)*(z.att+prior*attack_prior("att"))+w*(z.xatt+prior*attack_prior("xatt"))
+    den=(1-w)*(z.gf+prior*attack_prior("gf"))+w*(z.txg+prior*attack_prior("txg"))
+    z["goal_points_per_team_goal"]=div(num,den)
+    z["p60"]=div(z.sixty,z.n)
+    z["defcon_rate"]=ratio("hit","n","n")
+    z["concession_rate"]=ratio("pen","ga","m")
+    z["other_per_app"]=ratio("other","n","n")
+    z["save_points_per_app"]=ratio("savepts","save_n","save_n")
+    z["save_points_per_xga"]=ratio("savepts","txga","save_n")
+    # Missing/incomplete keeper save history => keep combined Other as before.
+    complete=z.pos.eq("GK")&z.save_n.eq(z.n)&z.save_points_per_xga.notna()&z.save_points_per_app.notna()
+    z.loc[~complete,["save_points_per_xga","save_points_per_app"]]=0.
+    z.loc[z.pos.eq("GK"),"defcon_rate"]=0.
+    z.loc[~z.pos.isin(["GK","DEF"]),"concession_rate"]=0.
+    z["appearances"]=z.n.fillna(0).astype(int)
+    z["historical_ppg"]=div(z.total_points,z.n)
+    z["save_split_available"]=complete
+    z["previous_prior_used"]=(z.previous_apps.gt(0)&(settings.previous_weight>0)&(prior>0))
+    z.loc[z.appearances.eq(0),list(PARAMS)]=np.nan
+    z["save_weight"]=settings.save_weight
+    return z[[*base.columns,"appearances","historical_ppg","previous_apps","previous_prior_used","save_points_per_app","save_split_available","save_weight",*PARAMS]].copy()
+
+def build_player_rates(players, player_matches, matches, prior=5., *, settings=None, previous=None, previous_totals=None, recent=True):
+    if players.empty: return pd.DataFrame()
+    settings=settings or PlayerSettings(prior_matches=prior)
+    base=_base(players)
+    raw=scoring_history(players,player_matches,matches)
+    h=calibrated_history(raw)
+    if previous_totals is None: previous_totals=previous_player_totals(previous)
+    result=rate_table(base,h,settings,previous_totals)
+    if recent:
+        result=result.merge(_recent_form(base,player_matches,matches),on="player_id",validate="one_to_one")
+    result["availability"]=result.status.map(STATUS).fillna("Unknown")
+    result["unavailable"]=result.status.isin(["i","s","u","n"])|result.chance_next.eq(0)
+    result.loc[result.chance_next.eq(0)&~result.status.isin(["i","s","u","n"]),"availability"]="0% next round"
+    result["low_sample"]=result.appearances.lt(5)
+    result.attrs["skipped_rows"]=raw.attrs.get("skipped_rows",0)
+    result.attrs["actual_fallback_rows"]=int((~raw.xg_valid).sum())
     return result
 
 
@@ -129,12 +264,25 @@ def parse_overrides(frame):
             if not np.isfinite(v) or not lo<=v<=hi:
                 raise ValueError(f"Invalid {k} for player {int(pid)} ({lo} to {hi}).")
             vals[k] = v
+        excluded=row.get("excluded_gameweeks")
+        if pd.notna(excluded) and str(excluded).strip():
+            try:
+                parts=[float(v.strip()) for v in str(excluded).split(";")]
+                if not all(np.isfinite(v) and v==int(v) and 1<=v<=38 for v in parts): raise ValueError()
+                vals["excluded_gameweeks"]=tuple(sorted(set(int(v) for v in parts)))
+            except (ValueError, TypeError, OverflowError):
+                raise ValueError(f"Invalid excluded gameweeks for player {int(pid)}; use semicolon-separated GW numbers.")
         if vals: result[(season,int(pid))] = vals
     return result
 
 
 def override_frame(overrides):
-    return pd.DataFrame([{"season":s,"player_id":p,**v} for (s,p),v in sorted(overrides.items())],columns=OVERRIDE_COLS)
+    rows=[]
+    for (s,p),v in sorted(overrides.items()):
+        row={"season":s,"player_id":p,**v}
+        row["excluded_gameweeks"]=";".join(map(str,v.get("excluded_gameweeks",())))
+        rows.append(row)
+    return pd.DataFrame(rows,columns=OVERRIDE_COLS)
 
 
 def effective_rates(rates, overrides, season):
@@ -142,15 +290,20 @@ def effective_rates(rates, overrides, season):
     if r.empty:
         return r
     r["overridden"] = False
+    r["excluded_gameweeks"] = [() for _ in range(len(r))]
     for idx, player in r.iterrows():
         vals = overrides.get((str(season),int(player.player_id)),{})
         for k,v in vals.items():
+            if k=="excluded_gameweeks":
+                r.at[idx,k]=tuple(v)
+                r.at[idx,"overridden"]=True
             if k in PARAMS:
                 r.at[idx,k] = v
                 r.at[idx,"overridden"] = True
     # These components never apply in these positions.
     r.loc[r.pos.eq("GK"),"defcon_rate"] = 0.
     r.loc[~r.pos.isin(["GK","DEF"]),"concession_rate"] = 0.
+    r.loc[~r.pos.eq("GK"),"save_points_per_xga"] = 0.
     return r
 
 
@@ -160,15 +313,28 @@ def project_player_fixtures(rates, team_forecasts):
         return pd.DataFrame()
     columns = ["fixture_id","gameweek","kickoff_time","team_id","team_code","opponent_code","venue","xg","xga","clean_sheet"]
     p = rates.merge(team_forecasts[columns],on="team_id",how="inner",validate="many_to_many")
-    if p.empty:
-        return p
+    return score_player_forecasts(p)
+
+def score_player_forecasts(p):
+    """Score rows already matched to the appropriate team and fixture."""
+    if p.empty: return p
+    p=p.copy()
+    if "excluded_gameweeks" not in p: p["excluded_gameweeks"]=[() for _ in range(len(p))]
     p["appearance_xp"] = 1+p.p60
     p["attack_xp"] = p.goal_points_per_team_goal*p.xg
     p["cs_xp"] = p.pos.map(CS_POINTS)*p.p60*p.clean_sheet
     p["defcon_xp"] = 2*p.defcon_rate
     p["conceded_xp"] = -p.concession_rate*p.xga
-    p["other_xp"] = p.other_per_app
+    # The combined historical Other rate remains backwards compatible. Its
+    # baseline save points are removed before adding matchup-specific saves.
+    saves_base=p.save_points_per_app.fillna(0.)
+    p["save_xp"] = (1-p.save_weight)*saves_base+p.save_weight*p.save_points_per_xga*p.xga
+    p["other_xp"] = p.other_per_app-saves_base
     p["xp"] = p[COMPONENTS].sum(axis=1,min_count=len(COMPONENTS))
+    p["conditional_xp"]=p.xp
+    p["manual_excluded"]=[int(gw) in gws if pd.notna(gw) else False for gw,gws in zip(p.gameweek,p.excluded_gameweeks)]
+    # Explicit user exclusions are the only zero/non-appearance forecast.
+    p.loc[p.manual_excluded,["xp",*COMPONENTS]]=0.
     # Don't imply a projection for an unknown player unless every applicable
     # parameter has been explicitly supplied.
     return p
@@ -178,9 +344,14 @@ def summarize_player_fixtures(p, gameweeks):
     """Aggregate multiple fixtures per week; blank cells remain blank."""
     if p.empty:
         return pd.DataFrame()
-    cols = ["player_id","player","name","pos","team_code","price","status","appearances","historical_ppg","overridden",*PARAMS]
+    cols = ["player_id","player","name","pos","team_code","price","status","availability","unavailable",
+            "news","chance_next","appearances","historical_ppg","recent_apps","recent_fixtures","last_app_gw",
+            "last_app_date","low_sample","previous_apps","previous_prior_used","save_split_available",
+            "save_points_per_app","overridden","excluded_gameweeks",*PARAMS]
+    cols=[c for c in cols if c in p]
     info = p[cols].drop_duplicates("player_id").set_index("player_id")
-    totals = p.groupby("player_id")[["xp",*COMPONENTS]].sum(min_count=1)
+    totals = p.groupby("player_id")[["xp","conditional_xp",*COMPONENTS]].sum(min_count=1)
+    totals["excluded_fixtures"]=p.groupby("player_id").manual_excluded.sum()
     weekly = p.groupby(["player_id","gameweek"]).xp.sum(min_count=1).unstack("gameweek")
     weekly = weekly.reindex(columns=list(gameweeks)); weekly.columns = [f"GW{g}" for g in gameweeks]
     return info.join(totals).join(weekly).reset_index()
@@ -204,6 +375,7 @@ def _show_parameter_editor(st, rates, effective, season, overrides):
             for k,(label,lo,hi) in PARAMS.items():
                 if k=="defcon_rate" and auto.pos=="GK": continue
                 if k=="concession_rate" and auto.pos not in ("GK","DEF"): continue
+                if k=="save_points_per_xga" and auto.pos!="GK": continue
                 av = auto[k]
                 auto_label = ("not available" if pd.isna(av) else f"{av:.1%}" if k in ("p60","defcon_rate") else f"{av:.3f}")
                 # Percent inputs are displayed as intuitive percentages.
@@ -216,11 +388,15 @@ def _show_parameter_editor(st, rates, effective, season, overrides):
                     step=1.0 if factor==100 else .01,format="%.1f" if factor==100 else "%.3f",
                     placeholder="Blank = automatic",key=f"xp_rate_{season}_{pid}_{rev}_{k}")
                 if new[k] is not None: new[k] /= factor
+            excluded=st.multiselect("Manually exclude gameweeks", list(range(1,39)),
+                default=list(existing.get("excluded_gameweeks",())), key=f"xp_exclude_{season}_{pid}_{rev}",
+                help="All fixtures in these gameweeks receive zero points. Use only for known absences; this does not estimate minutes.")
             c1,c2=st.columns(2)
             save=c1.form_submit_button("Apply overrides")
             reset=c2.form_submit_button("Reset to automatic")
         if save or reset:
             vals={k:float(v) for k,v in new.items() if v is not None} if save else {}
+            if save and excluded: vals["excluded_gameweeks"]=tuple(sorted(excluded))
             if vals: overrides[key]=vals
             else: overrides.pop(key,None)
             st.session_state["xp_overrides"]=overrides
@@ -241,7 +417,30 @@ def _show_parameter_editor(st, rates, effective, season, overrides):
                 st.error(f"Invalid overrides CSV: {exc}")
 
 
-def render_player_projections(d, season, ratings, baseline):
+def player_settings_editor(st):
+    defaults=load_player_settings()
+    if "player_settings" not in st.session_state:
+        st.session_state.player_settings=defaults.dict()
+    current=st.session_state.player_settings
+    with st.expander("Player model settings"):
+        with st.form(f"player_settings_form_{st.session_state.get('player_settings_rev',0)}"):
+            weight=st.slider("Expected player production weight",0.,1.,float(current["xg_weight"]),.05,format="%.2f",key=f"pmodel_weight_{st.session_state.get('player_settings_rev',0)}")
+            prev=st.slider("Previous-season share of attacking prior",0.,1.,float(current["previous_weight"]),.05,format="%.2f",key=f"pmodel_prev_{st.session_state.get('player_settings_rev',0)}")
+            prior=st.number_input("Player prior matches",min_value=0.,max_value=30.,value=float(current["prior_matches"]),step=1.,key=f"pmodel_prior_{st.session_state.get('player_settings_rev',0)}")
+            saves=st.slider("Goalkeeper matchup save weight",0.,1.,float(current["save_weight"]),.05,format="%.2f",key=f"pmodel_saves_{st.session_state.get('player_settings_rev',0)}")
+            apply=st.form_submit_button("Apply player settings")
+            reset=st.form_submit_button("Reset player defaults")
+        if apply or reset:
+            settings=defaults if reset else PlayerSettings(weight,prev,prior,saves)
+            st.session_state.player_settings=settings.dict()
+            st.session_state.player_settings_rev=st.session_state.get("player_settings_rev",0)+1
+            # Form widget values are rebuilt from current settings on rerun.
+            st.rerun()
+        st.download_button("Export player model settings",json.dumps(current,indent=2)+"\n",
+                           file_name="player_model_settings.json",mime="application/json")
+    return PlayerSettings(**current)
+
+def render_player_projections(d, season, ratings, baseline, previous=None):
     import streamlit as st
     st.title("Player projections")
     st.caption("Expected FPL points conditional on making an appearance in each fixture. No predicted minutes, lineup selection or non-appearance probabilities.")
@@ -261,7 +460,13 @@ def render_player_projections(d, season, ratings, baseline):
         except Exception as exc:
             st.error(f"Committed overrides invalid: {exc}");st.session_state["xp_overrides"]={}
     overrides=st.session_state["xp_overrides"]
-    rates=build_player_rates(d["players"],d["player_matches"],d["matches"])
+    settings=player_settings_editor(st)
+    old=previous_player_totals(previous)
+    if settings.previous_weight>0 and old.empty:
+        st.info(f"No usable {preceding_season(season)} player-code archive. The prior falls back to position averages. Re-import that season with the updated history importer to enable player priors.")
+    rates=build_player_rates(d["players"],d["player_matches"],d["matches"],settings=settings,previous_totals=old)
+    if rates.attrs.get("actual_fallback_rows"):
+        st.caption(f"{rates.attrs['actual_fallback_rows']} historical appearance rows have incomplete xG/xA; actual production used for both parts of the blend.")
     if rates.empty:
         st.info("No supported players in this dataset.");return
     effective=effective_rates(rates,overrides,season)
@@ -283,22 +488,36 @@ def render_player_projections(d, season, ratings, baseline):
     club=f1.selectbox("Club",["All"]+sorted(summary.team_code.unique()),key="xp_club")
     search=f2.text_input("Find player",key="xp_query")
     min_app=st.number_input("Minimum historical appearances",min_value=0,max_value=38,value=1,step=1,key="xp_min_app")
+    hide=st.checkbox("Hide currently unavailable players",value=True,key="xp_hide_unavailable",
+                    help="Injured, suspended, unavailable, not available or FPL 0% next-round chance. This is a ranking filter, not a future availability forecast.")
     v=summary[summary.pos.isin(pos)&summary.appearances.ge(min_app)].copy()
+    if hide: v=v[~v.unavailable]
+    v["Recent apps"]=v.recent_apps.astype(str)+"/"+v.recent_fixtures.astype(str)
+    v["Sample"]=np.where(v.low_sample,"Small (<5 apps)","")
+    v["last_app_date"]=pd.to_datetime(v.last_app_date,utc=True,errors="coerce").dt.strftime("%Y-%m-%d")
+    v["excluded_gameweeks"]=v.excluded_gameweeks.map(lambda g:";".join(map(str,g)))
     if club!="All": v=v[v.team_code.eq(club)]
     if search: v=v[v.player.str.contains(search,case=False,regex=False,na=False)|v.name.str.contains(search,case=False,regex=False,na=False)]
     st.caption("Gameweek totals sum scheduled fixtures, including doubles; — means no fixture or insufficient data. Players must appear for these projections to apply. Small samples and player role changes can distort rates.")
     details=st.checkbox("Show scoring-component totals",value=False,key="xp_components")
     show_rates=st.checkbox("Show effective player rates",value=False,key="xp_rates_visible")
-    columns=["player","pos","team_code","xp"]+[f"GW{g}" for g in gws]+["appearances","price","overridden"]
+    columns=["player","pos","team_code","xp"]+[f"GW{g}" for g in gws]+[
+        "availability","Recent apps","appearances","Sample","last_app_gw","previous_apps","price","overridden"]
+    columns+=["chance_next","news"]
+    if v.excluded_fixtures.gt(0).any(): columns+=["conditional_xp","excluded_gameweeks"]
+    st.caption("Recent apps counts appearances in the current club’s latest five completed fixtures. Official availability is a current snapshot, not an assumption about future fixtures. Manual GW exclusions are applied to totals; conditional xP is preserved.")
     if details: columns+=COMPONENTS
     if show_rates: columns+=list(PARAMS)
     names={"player":"Player","pos":"Pos","team_code":"Club","appearances":"Apps","price":"£m","overridden":"Edited",**LABELS,
            "goal_points_per_team_goal":"G+A pts / goal","p60":"60+ rate","defcon_rate":"Defcon rate",
-           "concession_rate":"Deduction / GA","other_per_app":"Other / app"}
+           "concession_rate":"Deduction / GA","save_points_per_xga":"Save pts / xGA","other_per_app":"Other incl. baseline saves / app",
+           "availability":"Status","last_app_gw":"Last played GW","previous_apps":"Prior-season apps",
+           "news":"FPL news","chance_next":"Next-round FPL chance (%)","conditional_xp":"Conditional xP","excluded_gameweeks":"Excluded GWs"}
     tab=v.sort_values("xp",ascending=False,na_position="last")[columns].rename(columns=names)
     fm={c:"{:.2f}" for c in ["Total xP","£m",*[f"GW{g}" for g in gws],*[LABELS[k] for k in COMPONENTS]] if c in tab}
     if show_rates: fm.update({"G+A pts / goal":"{:.3f}","60+ rate":"{:.1%}","Defcon rate":"{:.1%}",
-                               "Deduction / GA":"{:.3f}","Other / app":"{:.2f}"})
+                               "Deduction / GA":"{:.3f}","Save pts / xGA":"{:.3f}","Other incl. baseline saves / app":"{:.2f}"})
+    if "Conditional xP" in tab: fm["Conditional xP"]="{:.2f}"
     st.dataframe(tab.style.format(fm,na_rep="—"),hide_index=True,width="stretch",height=min(650,40+35*max(1,len(tab))))
     st.download_button("Download player projections CSV",v.sort_values("xp",ascending=False).to_csv(index=False).encode(),file_name=f"gw{start}_player_projections.csv",mime="text/csv",key="xp_download")
     _show_parameter_editor(st,rates,effective,season,overrides)
@@ -308,19 +527,23 @@ def render_player_projections(d, season, ratings, baseline):
         options={int(x.player_id):f"{x.player} ({x.team_code})" for x in ordered.itertuples()}
         pid=st.selectbox("Player",list(options),format_func=options.get,key="xp_detail")
         q=p[p.player_id.eq(pid)].sort_values(["gameweek","kickoff_time"]).copy()
+        selected=ordered.loc[ordered.player_id.eq(pid)].iloc[0]
+        st.caption(f"{selected.availability} · Recent appearances {selected['Recent apps']} · Last played GW {selected.last_app_gw if pd.notna(selected.last_app_gw) else '—'} · Previous-season appearances {selected.previous_apps}")
+        if selected.news: st.info(selected.news)
         q["Opponent"]=q.opponent_code+" ("+q.venue+")"
-        view=q[["gameweek","Opponent","xg","xga","clean_sheet","xp",*COMPONENTS]].rename(columns={"gameweek":"GW","xg":"Team xG","xga":"Team xGA","clean_sheet":"Team CS",**LABELS})
-        fmt={k:"{:.2f}" for k in ["Team xG","Team xGA","Total xP",*[LABELS[x] for x in COMPONENTS]]}
+        view=q[["gameweek","Opponent","xg","xga","clean_sheet","conditional_xp","manual_excluded","xp",*COMPONENTS]].rename(columns={"gameweek":"GW","xg":"Team xG","xga":"Team xGA","clean_sheet":"Team CS","conditional_xp":"Conditional xP","manual_excluded":"Excluded",**LABELS})
+        fmt={k:"{:.2f}" for k in ["Team xG","Team xGA","Total xP","Conditional xP",*[LABELS[x] for x in COMPONENTS]]}
         fmt["Team CS"]="{:.1%}"
         st.dataframe(view.style.format(fmt,na_rep="—"),hide_index=True,width="stretch")
     with st.expander("How projections are calculated"):
         st.markdown("""
 - **Appearance:** 1 + historical fraction of appearances lasting 60+ minutes.
-- **Goals and assists:** historical FPL goal + assist points per full team goal in games the player appeared, multiplied by team expected goals.
+- **Goals and assists:** blend actual and expected goal + assist FPL points, and blend actual and expected full-team goals in appearances, before taking their ratio. Expected assists are calibrated to FPL assists by position using the eligible historical sample. Multiply the rate by team expected goals.
 - **Clean sheets:** position-specific clean sheet points × historical 60+ fraction × team Poisson clean sheet probability.
 - **Defcon:** 2 × historical probability of reaching the position-specific threshold (10 for DEF, 12 for MID/FWD).
 - **Concessions:** negative historical points deducted per opponent goal in appearances, multiplied by expected goals against (GK/DEF only).
-- **Other:** historical residual points per appearance, including bonus, cards, keeper saves and other events not modeled separately.
+- **Saves:** GK historical save points per team xGA multiplied by fixture xGA, blended with the historical save-points average.
+- **Other:** historical residual points per appearance, including bonus, cards and other events, after separating baseline GK save points.
 
-Zero-minute games are excluded from player rates. Goal/assist and concession rates shrink toward position averages using five full-90 equivalents; defcon and other rates use five appearance equivalents. This is a current-season conditional model, not a forecast of availability. Changes in player rates apply to every selected fixture. No team-model settings or data refresh behavior are changed.
+Zero-minute games are excluded from player rates. Goal/assist and concession rates shrink using full-90 equivalents; defcon, saves and other rates use appearance equivalents. The attacking prior combines positional averages and qualifying prior-season player history matched by permanent code and position. Current-season data alone decides 60+ and defcon rates. Status filtering is not a probabilistic availability model. Manual gameweek exclusions override only the selected fixtures. The team model is independent.
 """)
