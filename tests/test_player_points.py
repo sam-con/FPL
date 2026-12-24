@@ -53,4 +53,72 @@ class PlayerPointsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_overrides(pd.DataFrame([{"season":"2030-31","player_id":1,"defcon_rate":1.1}]))
 
+
+class RevisedPlayerPointsTests(unittest.TestCase):
+    def test_blend_and_stable_player_prior(self):
+        from fpl.player_points import PlayerSettings, previous_player_totals
+        players,rows,matches,_=sample()
+        players["player_code"]=[111,222]
+        rows["expected_goals"]=[.4,.2,0]
+        rows["expected_assists"]=[.2,.3,0]
+        matches["home_xg"]=[1.5,2.,3.]
+        matches["away_xg"]=[.5,1.,1.]
+        # FPL assist calibration = 1 / (.2 + .3) = 2.0; xatt=6*.6+3*1=6.6.
+        r=build_player_rates(players,rows,matches,settings=PlayerSettings(.75,0,0,0))
+        self.assertAlmostEqual(r.loc[r.player_id.eq(1),"goal_points_per_team_goal"].iloc[0],
+                               (.25*9+.75*6.6)/(.25*3+.75*2.5))
+        # Prior is same permanent code, not season-local ID. Old rates are
+        # intentionally unlike current positional rates.
+        old=pd.DataFrame([dict(player_code=111,pos="DEF",n=10,m=10.,att=50.,xatt=50.,gf=10.,txg=10.)])
+        q=build_player_rates(players,rows,matches,settings=PlayerSettings(0,.5,5,0),previous_totals=old)
+        d=q.loc[q.player_id.eq(1)].iloc[0]
+        expected=(9+5*(.5*9/1.5+.5*50/10))/(3+5*(.5*3/1.5+.5*10/10))
+        self.assertAlmostEqual(d.goal_points_per_team_goal,expected)
+        self.assertTrue(d.previous_prior_used)
+        self.assertEqual(d.previous_apps,10)
+        mismatched=old.assign(pos="MID")
+        q=build_player_rates(players,rows,matches,settings=PlayerSettings(0,.5,5,0),previous_totals=mismatched)
+        self.assertFalse(q.loc[q.player_id.eq(1),"previous_prior_used"].iloc[0])
+
+    def test_goalkeeper_saves_not_double_counted(self):
+        from fpl.player_points import PlayerSettings
+        players,rows,matches,proj=sample()
+        players=players.iloc[:1].assign(position=1)
+        rows=rows.iloc[:2].assign(minutes=90,goals_scored=0,assists=0,clean_sheets=[1,0],
+            goals_conceded=[0,2],saves=[3,6],total_points=[7,3],expected_goals=0.,expected_assists=0.)
+        matches=matches.assign(home_xg=[1.,2.,1.],away_xg=[1.,1.,1.])
+        for weight in [0,1]:
+            rates=build_player_rates(players,rows,matches,settings=PlayerSettings(0,0,0,weight))
+            x=rates.iloc[0]
+            self.assertAlmostEqual(x.save_points_per_app,1.5)
+            self.assertAlmostEqual(x.save_points_per_xga,1)
+            self.assertAlmostEqual(x.other_per_app,1.5)
+            p=project_player_fixtures(effective_rates(rates,{},"2026-27"),proj.assign(xga=3.))
+            self.assertAlmostEqual(p.iloc[0].other_xp,0.)
+            self.assertAlmostEqual(p.iloc[0].save_xp,1.5 if weight==0 else 3.)
+
+    def test_availability_and_manual_exclusion(self):
+        players,rows,matches,proj=sample()
+        players.loc[0,"status"]="i"
+        players.loc[0,"news"]="Injured"
+        matches["gameweek"]=[1,2,3]
+        matches["kickoff_time"]=pd.date_range("2026-08-01",periods=3,tz="UTC")
+        rates=build_player_rates(players,rows,matches,prior=0)
+        r=rates.loc[rates.player_id.eq(1)].iloc[0]
+        self.assertTrue(r.unavailable)
+        self.assertEqual(r.recent_apps,2)
+        self.assertEqual(r.recent_fixtures,3)
+        self.assertEqual(r.last_app_gw,2)
+        override={("2030-31",1):{"excluded_gameweeks":(17,)}}
+        self.assertEqual(parse_overrides(override_frame(override)),override)
+        p=project_player_fixtures(effective_rates(rates,override,"2030-31"),proj)
+        q=p[p.player_id.eq(1)]
+        self.assertTrue(q.xp.eq(0).all())
+        self.assertTrue(q.conditional_xp.gt(0).all())
+        self.assertTrue(q.manual_excluded.all())
+        p=project_player_fixtures(effective_rates(rates,{},"2030-31"),proj)
+        self.assertTrue(p.loc[p.player_id.eq(1),"xp"].gt(0).all())
+        with self.assertRaises(ValueError):
+            parse_overrides(pd.DataFrame([{"season":"2030-31","player_id":1,"excluded_gameweeks":"17;99"}]))
+
 if __name__=="__main__": unittest.main()
