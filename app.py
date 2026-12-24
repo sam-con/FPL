@@ -10,7 +10,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from fpl.data import DATA,demo_data,load_season,seasons,load_odds
-from fpl.player_points import render_player_projections
+from fpl.player_points import render_player_projections, preceding_season
+from fpl.player_lab import render_player_lab
 from fpl.model import (Settings,load_settings,fit_strengths,project,rolling_backtest,eligible_history,
                        attach_odds,evaluate,split_batches,tuning_candidates)
 
@@ -29,6 +30,18 @@ def cached_load(season,version):
 def get_data(season):
     version="demo" if season=="DEMO" else (DATA/"seasons"/season/"metadata.json").stat().st_mtime_ns
     return cached_load(season,version)
+
+def get_previous_data(season, current):
+    """Previous completed season only, never data after the current season started."""
+    name=preceding_season(season)
+    if name not in seasons(): return None
+    previous,_=get_data(name)
+    if previous["players"].empty or len(previous["matches"])!=380 or not previous["fixtures"].finished.all():
+        return None
+    end=pd.to_datetime(previous["matches"].kickoff_time,utc=True).max()
+    start=pd.to_datetime(current["fixtures"].kickoff_time,utc=True).min()
+    if pd.isna(end) or pd.isna(start) or end>=start: return None
+    return previous
 
 @st.cache_data(max_entries=40,show_spinner=False)
 def ratings_cached(matches,teams,settings):
@@ -79,7 +92,7 @@ def settings_from_sidebar():
     half=st.sidebar.slider("Half-life (matches)",2.,40.,float(defaults.half_life or 15.),1.,disabled=not decay,key="half")
     adjust=st.sidebar.checkbox("Opponent-adjust team strengths",value=defaults.opponent_adjusted,key="adjust")
     ridge=st.sidebar.slider("Strength regularization (prior matches)",0.,12.,float(defaults.prior_matches),1.,disabled=not adjust,key="ridge")
-    st.sidebar.caption("The shipped defaults reproduce the workbook. Opponent adjustment and time decay are experimental until validated.")
+    st.sidebar.caption("The shipped defaults use opponent-adjusted strengths with equal historical weights. Change settings independently from the player model.")
     if st.sidebar.button("Reset to committed defaults"):
         st.session_state.pending=defaults;st.rerun()
     settings=Settings(x,home,half if decay else None,adjust,ridge)
@@ -477,17 +490,19 @@ def main():
     except Exception as exc:
         st.error(f"Dataset could not be loaded: {exc}");st.stop()
     st.sidebar.caption(f"Source: {meta.get('source')}\n\nUpdated: {meta.get('updated_at')}")
-    page=st.sidebar.radio("Navigate",["Fixture explorer","Player projections","Team ratings","Gameweek projections","Model lab","Data explorer"])
+    page=st.sidebar.radio("Navigate",["Fixture explorer","Player projections","Team ratings","Gameweek projections","Model lab","Player model lab","Data explorer"])
     s=settings_from_sidebar();odds=odds_source()
     if page=="Data explorer":
         data_explorer(d,meta,odds);return
+    if page=="Player model lab":
+        render_player_lab(selected,available,s,get_data,get_previous_data);return
     if len(d["matches"])<10:
         st.info("The dataset needs at least ten completed matches for team strengths. Visit Data explorer to inspect current inputs.")
         return
     try:
         r,b=ratings_cached(d["matches"],d["teams"],s)
         if page=="Fixture explorer":fixture_explorer(d,selected,s,r,b)
-        elif page=="Player projections":render_player_projections(d,selected,r,b)
+        elif page=="Player projections":render_player_projections(d,selected,r,b,get_previous_data(selected,d))
         elif page=="Team ratings":team_ratings(d,s,r,b)
         elif page=="Gameweek projections":gw_view(d,selected,s,odds)
         else: model_lab(s,selected,available,odds)
