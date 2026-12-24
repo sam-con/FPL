@@ -26,7 +26,7 @@ def import_season(season,root=DATA,local=None):
             raise ValueError("Refusing to overwrite current-season live data with an archive.")
     teams=normalize_teams(read_csv(season,"teams.csv",local).to_dict("records"))
     fixtures=normalize_fixtures(read_csv(season,"fixtures.csv",local).to_dict("records"),season)
-    records=read_csv(season,"gws/merged_gw.csv",local)
+    records=read_csv(season,"gws/merged_gw.csv",local).drop_duplicates().reset_index(drop=True)
     must={"element","fixture","was_home","minutes","expected_goals"}
     if not must<=set(records): raise ValueError(f"Archive missing fields: {must-set(records)}")
     if len(teams)!=20 or len(fixtures)!=380 or not fixtures.finished.all():
