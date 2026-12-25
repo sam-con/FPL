@@ -4,29 +4,30 @@ No availability forecast, current injury status, or manual overrides enter
 historical scoring. Each batch uses the team's actual historical fixture/club,
 the forecast team rates, and player statistics available before the deadline.
 """
-# Complete goalkeeper-model release: includes the Streamlit page entry point.
 from dataclasses import replace
 import math
 import numpy as np
 import pandas as pd
 from fpl.model import rolling_backtest, eligible_history
 from fpl.player_points import (
-    PlayerSettings, _base, scoring_history, calibrated_history, previous_player_totals,
+    PlayerSettings, COMPONENTS, _base, scoring_history, calibrated_history, previous_player_totals,
     rate_table, score_player_forecasts, player_settings_editor,
     fit_keeper_save_model, keeper_save_forecasts,
 )
 
 def comparison_variants(current):
-    legacy=PlayerSettings(0.,0.,5.,0.,"legacy")
+    legacy=PlayerSettings(0.,0.,5.,0.,"legacy","residual")
     return {
         "Original · actual production":legacy,
         "25% expected":replace(legacy,xg_weight=.25),
         "50% expected":replace(legacy,xg_weight=.50),
         "75% expected":replace(legacy,xg_weight=.75),
         "100% expected":replace(legacy,xg_weight=1.),
-        "75% + player prior":PlayerSettings(.75,.50,5.,0.,"legacy"),
-        "Legacy · xGA saves":PlayerSettings(keeper_model="legacy"),
-        "Revised · GK save volume + bonus":PlayerSettings(),
+        "75% + player prior":PlayerSettings(.75,.50,5.,0.,"legacy","residual"),
+        "Legacy · xGA saves":PlayerSettings(keeper_model="legacy",scoring_model="residual"),
+        "Revised · GK save volume + bonus":PlayerSettings(scoring_model="residual"),
+        "Previous scoring · matched settings":replace(current,scoring_model="residual"),
+        "Explicit FPL scoring · matched settings":replace(current,scoring_model="events"),
         "Custom settings":current,
     }
 
@@ -50,7 +51,7 @@ def rolling_player_backtest(data, season, team_settings, variants, previous=None
         training=calibrated_history(h[h.fixture_id.isin(train_fixtures)])
         # Known only after kickoff: solely the evaluation cohort. No minutes
         # or actual match outcomes are used to estimate player rates.
-        actual=h[h.fixture_id.isin(test_fixtures)][["player_id","fixture_id","team_id","pos","att","hit","cs","savepts","save_valid","total_points"]]
+        actual=h[h.fixture_id.isin(test_fixtures)][["player_id","fixture_id","team_id","pos","att","hit","cs","savepts","save_valid","total_points","bonus","actual_unexplained"]]
         if training.empty or actual.empty: continue
         forecasts=pred[["fixture_id","team_id","team_code","opponent_code","venue","xg","xga","clean_sheet","gameweek","forecast_cutoff"]].copy()
         model=fit_keeper_save_model(training,train_matches) if any(s.keeper_model=="matchup" for s in variants.values()) else None
@@ -70,9 +71,9 @@ def rolling_player_backtest(data, season, team_settings, variants, previous=None
                 scored=score_player_forecasts(match)
                 scored=scored.dropna(subset=["xp","attack_xp","total_points"])
                 result=scored[["gameweek","forecast_cutoff","fixture_id","player_id","player","team_code","pos",
-                    "appearances","previous_prior_used","xp","attack_xp","defcon_xp","cs_xp","save_xp",
-                    "total_points","att","hit","cs","savepts","save_valid","keeper_save_source"]].copy()
-                result=result.rename(columns={"total_points":"actual_xp","att":"actual_attack","cs":"actual_cs","savepts":"actual_saves"})
+                    "appearances","previous_prior_used","xp",*COMPONENTS,
+                    "total_points","att","hit","cs","savepts","save_valid","keeper_save_source","bonus","actual_unexplained","scoring_model"]].copy()
+                result=result.rename(columns={"total_points":"actual_xp","att":"actual_attack","cs":"actual_cs","savepts":"actual_saves","bonus":"actual_bonus"})
                 result["actual_defcon"]=2*result.hit
                 result=result.drop(columns="hit")
                 cache[settings]=result.copy()
@@ -106,11 +107,16 @@ def evaluate_players(p):
     attackers=p.pos.isin(["MID","FWD"])
     keepers=p.pos.eq("GK")
     def rms(e): return float(np.sqrt(np.mean(e**2))) if len(e) else np.nan
+    bonus_mask=p.scoring_model.eq("events") & p.actual_bonus.notna()
+    audit=p.actual_unexplained.dropna()
     return dict(n=len(p),rmse=rms(err),mae=float(err.abs().mean()),bias=float(err.mean()),
                 attack_n=int(attackers.sum()),attack_rmse=rms(atk[attackers]),
                 gk_n=int(keepers.sum()),gk_rmse=rms(err[keepers]),
                 gk_save_rmse=rms((p.save_xp-p.actual_saves)[keepers&p.save_valid]),
-                prior_n=int(p.previous_prior_used.sum()))
+                prior_n=int(p.previous_prior_used.sum()),
+                bonus_n=int(bonus_mask.sum()),bonus_rmse=rms((p.bonus_xp-p.actual_bonus)[bonus_mask]),
+                bonus_bias=float((p.bonus_xp-p.actual_bonus)[bonus_mask].mean()),
+                audit_n=len(audit),audit_mismatch=int(audit.abs().gt(1e-7).sum()))
 
 def metrics_table(p):
     if p.empty:return pd.DataFrame()
@@ -130,7 +136,7 @@ def render_player_lab(season, available, team_settings, get_data, get_previous):
     min_apps=st.number_input("Minimum prior appearances",1,20,1,key="player_lab_apps")
     pos=st.multiselect("Evaluate positions",["GK","DEF","MID","FWD"],default=["GK","DEF","MID","FWD"],key="player_lab_pos")
     variants=comparison_variants(settings)
-    selected=st.multiselect("Models to compare",list(variants),default=["Original · actual production","75% expected","75% + player prior","Legacy · xGA saves","Revised · GK save volume + bonus","Custom settings"],key="player_lab_variants_v2")
+    selected=st.multiselect("Models to compare",list(variants),default=["Previous scoring · matched settings","Explicit FPL scoring · matched settings"],key="player_lab_variants_v3")
     if not names or not selected or not pos: st.info("Select seasons, positions and models.");return
     variants={key:variants[key] for key in selected}
     signature=(tuple(names),n,min_apps,tuple(variants.items()),team_settings)
@@ -159,11 +165,12 @@ def render_player_lab(season, available, team_settings, get_data, get_previous):
     p=p[p.pos.isin(pos)]
     if p.empty: st.info("No appearances match the selected positions.");return
     earlier,late=split_player_batches(p)
-    fmt={k:"{:.3f}" for k in ["rmse","mae","bias","attack_rmse","gk_rmse","gk_save_rmse"]}
+    fmt={k:"{:.3f}" for k in ["rmse","mae","bias","attack_rmse","gk_rmse","gk_save_rmse","bonus_rmse","bonus_bias"]}
     for label,q in [("All evaluated gameweeks",p),("Earlier evaluation",earlier),("Held-out latest gameweeks",late)]:
         st.subheader(label)
         if q.empty: st.info("Not enough completed batches for a held-out comparison.")
         else: st.dataframe(metrics_table(q).style.format(fmt,na_rep="—"),hide_index=True,width="stretch")
+    st.caption("Compare the two matched-settings models to isolate the scoring changes. Bonus RMSE/bias is reported only for explicit scoring; old bonus is embedded in Other. Audit mismatches count complete observed rows whose recorded point components do not reconcile; they are never forecast as residual points.")
     st.caption("RMSE and MAE are points per appearance (lower is better); bias is forecast minus actual. Attack RMSE uses MID/FWD goals + assists only; GK RMSE uses total keeper points; GK save RMSE uses known save points. Prior n counts appearances using a previous-season player prior.")
     by=[]
     for (label,position),q in p.groupby(["model","pos"],sort=False):
