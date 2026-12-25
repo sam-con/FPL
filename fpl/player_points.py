@@ -29,13 +29,30 @@ PARAMS = {
     "other_per_app": ("Other points per appearance (includes baseline GK saves)", -20., 30.),
 }
 OVERRIDE_COLS = ["season", "player_id", *PARAMS, "excluded_gameweeks"]
-COMPONENTS = ["appearance_xp", "attack_xp", "cs_xp", "defcon_xp", "conceded_xp", "save_xp", "other_xp"]
+BASE_COMPONENTS = ["appearance_xp", "attack_xp", "cs_xp", "defcon_xp", "conceded_xp", "save_xp"]
+# FPL scoring events not already covered by the base components.
+EVENT_POINTS = {"yellow_only":-1, "red_cards":-3, "own_goals":-2,
+                "penalties_saved":5, "penalties_missed":-2}
+EVENT_COLUMNS = {"yellow_only":"yellow_card_xp", "red_cards":"red_card_xp",
+                 "own_goals":"own_goal_xp", "penalties_saved":"penalty_save_xp",
+                 "penalties_missed":"penalty_miss_xp"}
+EVENT_COMPONENTS = ["bonus_xp", *EVENT_COLUMNS.values()]
+COMPONENTS = [*BASE_COMPONENTS, "other_xp", *EVENT_COMPONENTS]
+SCORING_MODELS = {"events":"Explicit FPL events · conditional bonus",
+                  "residual":"Previous · historical Other"}
+BONUS_STATES = [(0,0),(1,0),(0,1),(1,1)]
+def scoring_components(model):
+    return BASE_COMPONENTS+(EVENT_COMPONENTS if model=="events" else ["other_xp"])
+
 LABELS = {"appearance_xp":"Appearance", "attack_xp":"Goals + assists", "cs_xp":"Clean sheets",
           "defcon_xp":"Defcon", "conceded_xp":"Concessions", "save_xp":"Saves",
-          "other_xp":"Other", "xp":"Total xP"}
+          "other_xp":"Other (previous model)", "xp":"Total xP",
+          "bonus_xp":"Bonus", "yellow_card_xp":"Yellow cards", "red_card_xp":"Red cards",
+          "own_goal_xp":"Own goals", "penalty_save_xp":"Penalty saves",
+          "penalty_miss_xp":"Penalty misses"}
 FIELDS = ["n","m","sixty","gf","ga","att","xatt","txg","txga","hit","pen","other","savepts","save_n","total_points"]
-KEEPER_MODELS = {"matchup": "Revised · save volume + conditional bonus",
-                 "legacy": "Legacy · saves per xGA + flat bonus"}
+KEEPER_MODELS = {"matchup": "Revised · opponent-adjusted save volume",
+                 "legacy": "Legacy · saves per xGA"}
 
 @dataclass(frozen=True)
 class PlayerSettings:
@@ -44,6 +61,7 @@ class PlayerSettings:
     prior_matches: float = 5.
     save_weight: float = 1.
     keeper_model: str = "matchup"
+    scoring_model: str = "events"
 
     def __post_init__(self):
         for key in ("xg_weight","previous_weight","save_weight"):
@@ -54,6 +72,8 @@ class PlayerSettings:
             raise ValueError("Player prior must be non-negative.")
         if self.keeper_model not in KEEPER_MODELS:
             raise ValueError("Unknown goalkeeper model.")
+        if self.scoring_model not in SCORING_MODELS:
+            raise ValueError("Unknown FPL scoring model.")
 
     def dict(self):
         return asdict(self)
@@ -104,7 +124,7 @@ def scoring_history(players, player_matches, matches):
         raise ValueError("Duplicate fixture/player rows. Refresh validated data first.")
     h=player_matches.drop(columns=["gameweek","kickoff_time","raw_json"],errors="ignore").merge(f,on="fixture_id",how="inner",validate="many_to_one")
     h=h.merge(base[["player_id","player_code","pos"]],on="player_id",how="inner",validate="many_to_one")
-    for key in need+["expected_goals","expected_assists","saves","bonus","defensive_contribution","clearances_blocks_interceptions","tackles","recoveries"]:
+    for key in need+["expected_goals","expected_assists","saves","bonus","defensive_contribution","clearances_blocks_interceptions","tackles","recoveries","yellow_cards","red_cards","own_goals","penalties_saved","penalties_missed"]:
         h[key]=pd.to_numeric(h.get(key,pd.Series(np.nan,index=h.index)),errors="coerce")
     h=h[h.minutes.gt(0)].copy()
     derived=h.clearances_blocks_interceptions+h.tackles+np.where(h.pos.eq("DEF"),0,h.recoveries)
@@ -130,6 +150,16 @@ def scoring_history(players, player_matches, matches):
     h["save_valid"]=h.pos.eq("GK") & h.saves.notna() & h.saves.ge(0) & h.txga.notna() & h.txga.ge(0)
     h["savepts"]=np.where(h.save_valid,np.floor(h.saves.fillna(0)/3),0.)
     h["save_n"]=h.save_valid.astype(float)
+    # A red card deduction subsumes yellow cards in the same appearance.
+    # Missing event statistics are unknown, not observed zeros.
+    h["yellow_only"]=h.yellow_cards.where(h.red_cards.eq(0),0.).where(h.red_cards.notna())
+    h["attack_return"]=(h.goals_scored+h.assists).gt(0).astype(int)
+    h["earned_cs"]=(h.clean_sheets.gt(0)&h.pos.ne("FWD")).astype(int)
+    h["save_points_observed"]=np.floor(h.saves.where(h.saves.ge(0))/3).where(h.pos.eq("GK"),0.)
+    # Audit only: never predict this residual or use it to fill missing events.
+    actual_events=pd.DataFrame({k:h[k]*v for k,v in EVENT_POINTS.items()})
+    actual_events["penalties_saved"]=actual_events.penalties_saved.where(h.pos.eq("GK"),0.)
+    h["actual_unexplained"]=h.other-h.save_points_observed-h.bonus-actual_events.sum(axis=1,min_count=len(EVENT_POINTS))
     h["xg_valid"]=h[["expected_goals","expected_assists","txg"]].notna().all(axis=1)&h[["expected_goals","expected_assists","txg"]].ge(0).all(axis=1)
     h.attrs["skipped_rows"]=n_before-len(h)
     return h
@@ -267,6 +297,56 @@ def _keeper_bonus_rates(z,h,prior):
         z[col]=shrink(records.xs(cs,level="csbin"),float(league.loc[cs]))
     z["keeper_other_residual"]=shrink(g.groupby("player_id").residual.agg(["sum","count"]),g.residual.mean())
 
+def _event_rates(z,h,prior):
+    """Fit only observed scoring events; regularize toward position averages.
+
+    Bonus uses four observed return states. Ten pseudo-appearances per state
+    (or more if the configured prior is larger) suppress tiny-sample extremes.
+    Cards and rare events are appearance rates; no mystery-points residual.
+    """
+    prior=max(10.,float(prior))
+    cols=[]
+    def shrink(frame, key, fallback):
+        valid=frame.loc[frame[key].notna() & frame[key].ge(0) & np.isfinite(frame[key])]
+        pos_mean=z.pos.map(valid.groupby("pos")[key].mean()).fillna(fallback)
+        rec=valid.groupby("player_id")[key].agg(["sum","count"])
+        return (z.player_id.map(rec["sum"]).fillna(0)+prior*pos_mean)/(z.player_id.map(rec["count"]).fillna(0)+prior)
+    # Estimate composition of attacking returns; keep the existing projected
+    # G+A point total, then convert to an event-count mean for bonus.
+    g=h.groupby("player_id").goals_scored.sum()
+    a=h.groupby("player_id").assists.sum()
+    pg=h.groupby("pos").goals_scored.sum()
+    pa=h.groupby("pos").assists.sum()
+    pos_share=z.pos.map(pg/(pg+pa).replace(0,np.nan)).fillna(.5)
+    z["goal_share"]=(z.player_id.map(g).fillna(0)+prior*pos_share)/(z.player_id.map(g).fillna(0)+z.player_id.map(a).fillna(0)+prior)
+    z["points_per_return"]=3+(z.pos.map(GOAL_POINTS)-3)*z.goal_share
+    cols+=["goal_share","points_per_return"]
+    known=h.loc[h.bonus.between(0,3)]
+    # For an unobserved position/state, use observed state data across
+    # positions, not an unconditional mean that could invent state effects.
+    for ar,cs in BONUS_STATES:
+        state=known.loc[known.attack_return.eq(ar)&known.earned_cs.eq(cs)]
+        fallback=float(state.bonus.mean()) if not state.empty else 0.
+        key=f"bonus_{ar}{cs}"
+        z[key]=shrink(state,"bonus",fallback).clip(0,3)
+        cols.append(key)
+    for key in EVENT_POINTS:
+        rate=f"event_{key}"
+        z[rate]=shrink(h,key,0.)
+        if key=="penalties_saved":
+            # Penalties faced are not recorded. A single save tells us very
+            # little about future penalty opportunity or saving ability.
+            # Pool observed saves per GK 90, then scale by appearance exposure.
+            gk=h.loc[h.pos.eq("GK") & h.penalties_saved.notna() & h.penalties_saved.ge(0)]
+            per90=gk.penalties_saved.sum()/gk.m.sum() if gk.m.sum()>0 else 0.
+            z[rate]=(per90*z.keeper_minutes_share.fillna(0.)).where(z.pos.eq("GK"),0.)
+        cols.append(rate)
+    z["event_save_baseline"]=shrink(h.loc[h.pos.eq("GK")],"save_points_observed",0.).where(z.pos.eq("GK"),0.)
+    # Historical save data (even if the xGA field is missing) can be used as
+    # fallback. The old residual is never used as a substitute.
+    cols.append("event_save_baseline")
+    return cols
+
 def rate_table(base, h, settings, previous_totals=None):
     """Estimate regularized rates from a pre-calibrated eligible history."""
     totals=h.groupby("player_id")[FIELDS].sum()
@@ -316,9 +396,11 @@ def rate_table(base, h, settings, previous_totals=None):
     z["keeper_model"]=settings.keeper_model
     z["keeper_minutes_share"]=div(z.m,z.n).clip(0.,1.)
     _keeper_bonus_rates(z,h,settings.prior_matches)
+    event_cols=_event_rates(z,h,settings.prior_matches)
+    z["scoring_model"]=settings.scoring_model
     return z[[*base.columns,"appearances","historical_ppg","previous_apps","previous_prior_used",
               "save_points_per_app","save_split_available","save_weight","keeper_model","keeper_minutes_share",
-              "keeper_bonus_cs","keeper_bonus_no_cs","keeper_other_residual",*PARAMS]].copy()
+              "keeper_bonus_cs","keeper_bonus_no_cs","keeper_other_residual","scoring_model",*event_cols,*PARAMS]].copy()
 
 def build_player_rates(players, player_matches, matches, prior=5., *, settings=None, previous=None, previous_totals=None, recent=True):
     if players.empty: return pd.DataFrame()
@@ -335,6 +417,10 @@ def build_player_rates(players, player_matches, matches, prior=5., *, settings=N
     result.loc[result.chance_next.eq(0)&~result.status.isin(["i","s","u","n"]),"availability"]="0% next round"
     result["low_sample"]=result.appearances.lt(5)
     result.attrs["skipped_rows"]=raw.attrs.get("skipped_rows",0)
+    result.attrs["event_coverage"]={k:int(raw[k].notna().sum()) for k in ["bonus",*EVENT_POINTS]}
+    result.attrs["event_rows"]=len(raw)
+    result.attrs["audit_rows"]=int(raw.actual_unexplained.notna().sum())
+    result.attrs["audit_mismatches"]=int(raw.actual_unexplained.dropna().abs().gt(1e-7).sum())
     result.attrs["actual_fallback_rows"]=int((~raw.xg_valid).sum())
     result.attrs["keeper_save_model"]=fit_keeper_save_model(h,matches) if settings.keeper_model=="matchup" else None
     return result
@@ -398,6 +484,7 @@ def effective_rates(rates, overrides, season):
                 r.at[idx,k]=tuple(v)
                 r.at[idx,"overridden"]=True
             if k in PARAMS:
+                if k=="other_per_app" and player.get("scoring_model")=="events": continue
                 r.at[idx,k] = v
                 r.at[idx,"overridden"] = True
                 if "override_"+k in r:
@@ -459,6 +546,39 @@ def score_player_forecasts(p):
         prob=p.clean_sheet*p.p60
         p.loc[bonus,"keeper_bonus_xp"]=(prob*p.keeper_bonus_cs+(1-prob)*p.keeper_bonus_no_cs)[bonus]
         p.loc[bonus,"other_xp"]=p.loc[bonus,"keeper_bonus_xp"]+p.loc[bonus,"keeper_other_residual"]
+    # Keep exactly one copy of every scoring component. The previous mode
+    # retains its historical Other for like-for-like retrospective comparison.
+    for c in EVENT_COMPONENTS: p[c]=0.
+    p["attack_return_probability"]=np.nan
+    p["earned_cs_probability"]=np.nan
+    events=p.get("scoring_model",pd.Series("residual",index=p.index)).eq("events")
+    if events.any():
+        p.loc[events,"other_xp"]=0.
+        # Poisson approximation for one or more FPL goals/assists conditional
+        # on appearing. CS probability is specifically earning FPL CS points.
+        ar=-np.expm1(-p.attack_xp.clip(lower=0)/p.points_per_return)
+        cs=(p.p60*p.clean_sheet).where(p.pos.ne("FWD"),0.).clip(0,1)
+        p.loc[events,"attack_return_probability"]=ar[events]
+        p.loc[events,"earned_cs_probability"]=cs[events]
+        bonus=((1-ar)*(1-cs)*p.bonus_00 + ar*(1-cs)*p.bonus_10
+               +(1-ar)*cs*p.bonus_01+ar*cs*p.bonus_11)
+        p.loc[events,"bonus_xp"]=bonus[events]
+        for key,points in EVENT_POINTS.items():
+            p.loc[events,EVENT_COLUMNS[key]]=points*p.loc[events,"event_"+key]
+        # No residual fallback for incomplete GK history. Preserve manual
+        # saves overrides, and use known save points if a matchup fit is absent.
+        g=events & p.pos.eq("GK") & p.appearances.gt(0) & ~flag("save_points_per_xga")
+        fallback=p.event_save_baseline
+        mu=p.get("keeper_team_saves",pd.Series(np.nan,index=p.index))*p.keeper_minutes_share
+        matchup=g & p.keeper_model.eq("matchup")
+        modeled=matchup & np.isfinite(mu) & mu.ge(0)
+        missing=g & ~p.save_split_available
+        p.loc[matchup|missing,"save_xp"]=fallback[matchup|missing]
+        p.loc[matchup|missing,"keeper_save_source"]="Observed save points (position-shrunk fallback)"
+        p.loc[modeled,"keeper_expected_saves"]=mu[modeled]
+        p.loc[modeled,"save_xp"]=(1-p.save_weight[modeled])*fallback[modeled]+p.save_weight[modeled]*expected_save_points(mu[modeled])
+        p.loc[modeled,"keeper_save_source"]="Opponent-adjusted save volume"
+        p.loc[events & p.pos.eq("GK"),"keeper_bonus_xp"]=p.loc[events & p.pos.eq("GK"),"bonus_xp"]
     p["xp"] = p[COMPONENTS].sum(axis=1,min_count=len(COMPONENTS))
     p["conditional_xp"]=p.xp
     p["manual_excluded"]=[int(gw) in gws if pd.notna(gw) else False for gw,gws in zip(p.gameweek,p.excluded_gameweeks)]
@@ -477,7 +597,7 @@ def summarize_player_fixtures(p, gameweeks):
     cols = ["player_id","player","name","pos","team_code","price","status","availability","unavailable",
             "news","chance_next","appearances","historical_ppg","recent_apps","recent_fixtures","last_app_gw",
             "last_app_date","low_sample","previous_apps","previous_prior_used","save_split_available",
-            "save_points_per_app","overridden","excluded_gameweeks",*PARAMS]
+            "save_points_per_app","overridden","excluded_gameweeks","scoring_model",*PARAMS]
     cols=[c for c in cols if c in p]
     info = p[cols].drop_duplicates("player_id").set_index("player_id")
     totals = p.groupby("player_id")[["xp","conditional_xp",*COMPONENTS]].sum(min_count=1)
@@ -503,6 +623,7 @@ def _show_parameter_editor(st, rates, effective, season, overrides):
         new = {}
         with st.form(f"xp_rates_{season}_{pid}_{rev}"):
             for k,(label,lo,hi) in PARAMS.items():
+                if k=="other_per_app" and auto.scoring_model=="events": continue
                 if k=="defcon_rate" and auto.pos=="GK": continue
                 if k=="concession_rate" and auto.pos not in ("GK","DEF"): continue
                 if k=="save_points_per_xga" and auto.pos!="GK": continue
@@ -526,13 +647,14 @@ def _show_parameter_editor(st, rates, effective, season, overrides):
             reset=c2.form_submit_button("Reset to automatic")
         if save or reset:
             vals={k:float(v) for k,v in new.items() if v is not None} if save else {}
+            if save and auto.scoring_model=="events" and "other_per_app" in existing: vals["other_per_app"]=existing["other_per_app"]
             if save and excluded: vals["excluded_gameweeks"]=tuple(sorted(excluded))
             if vals: overrides[key]=vals
             else: overrides.pop(key,None)
             st.session_state["xp_overrides"]=overrides
             st.session_state["xp_edit_revision"]=rev+1
             st.rerun()
-        if existing: st.caption("Overrides active for this player.")
+        if existing: st.caption("Overrides saved for this player. Other overrides apply only to the previous scoring model.")
         st.divider()
         st.caption("Overrides are session-only unless saved. Export the CSV and commit it to data/player_overrides.csv in GitHub, or re-upload it in another session.")
         st.download_button("Export overrides CSV",override_frame(overrides).to_csv(index=False).encode(),
@@ -561,12 +683,15 @@ def player_settings_editor(st):
             keeper=st.selectbox("Goalkeeper model",list(KEEPER_MODELS),
                                 index=list(KEEPER_MODELS).index(current["keeper_model"]),
                                 format_func=KEEPER_MODELS.get,key=f"pmodel_keeper_{st.session_state.get('player_settings_rev',0)}")
+            scoring=st.selectbox("FPL scoring model",list(SCORING_MODELS),
+                                index=list(SCORING_MODELS).index(current["scoring_model"]),
+                                format_func=SCORING_MODELS.get,key=f"pmodel_scoring_{st.session_state.get('player_settings_rev',0)}")
             saves=st.slider("Goalkeeper matchup save weight",0.,1.,float(current["save_weight"]),.05,format="%.2f",key=f"pmodel_saves_{st.session_state.get('player_settings_rev',0)}")
             st.caption("Save weight blends the chosen matchup model with historical save points. Missing matchup data uses historical saves; manual GK rate overrides retain their original formulas.")
             apply=st.form_submit_button("Apply player settings")
             reset=st.form_submit_button("Reset player defaults")
         if apply or reset:
-            settings=defaults if reset else PlayerSettings(weight,prev,prior,saves,keeper)
+            settings=defaults if reset else PlayerSettings(weight,prev,prior,saves,keeper,scoring)
             st.session_state.player_settings=settings.dict()
             st.session_state.player_settings_rev=st.session_state.get("player_settings_rev",0)+1
             # Form widget values are rebuilt from current settings on rerun.
@@ -618,6 +743,15 @@ def render_player_projections(d, season, ratings, baseline, previous=None):
     p=project_player_fixtures(effective,project(upcoming[upcoming.gameweek.isin(gws)],ratings,baseline,season))
     if p.empty:
         st.info("No player fixtures in this window.");return
+    if settings.scoring_model=="events":
+        st.caption("Explicit FPL scoring: bonus is conditional on attacking returns and earned clean sheets; no historical miscellaneous residual.")
+        coverage=rates.attrs.get("event_coverage",{})
+        incomplete=[k for k,n in coverage.items() if n<rates.attrs.get("event_rows",0)]
+        if incomplete:
+            st.warning("Incomplete historical event fields: "+", ".join(incomplete)+". Only observed rows inform these rates; wholly missing events use zero or an observed positional prior.")
+        audited=rates.attrs.get("audit_rows",0)
+        if audited and rates.attrs.get("audit_mismatches",0):
+            st.caption(f"Scoring audit: {rates.attrs['audit_mismatches']} of {audited} complete historical appearances did not reconcile to explicit recorded scoring. No residual is projected.")
     if settings.keeper_model=="matchup" and rates.attrs.get("keeper_save_model") is None:
         st.info("Insufficient complete historical keeper save data for matchup fitting; historical save points are used until enough data is available.")
     summary=summarize_player_fixtures(p,gws)
@@ -643,8 +777,9 @@ def render_player_projections(d, season, ratings, baseline, previous=None):
     columns+=["chance_next","news"]
     if v.excluded_fixtures.gt(0).any(): columns+=["conditional_xp","excluded_gameweeks"]
     st.caption("Recent apps counts appearances in the current club’s latest five completed fixtures. Official availability is a current snapshot, not an assumption about future fixtures. Manual GW exclusions are applied to totals; conditional xP is preserved.")
-    if details: columns+=COMPONENTS
-    if show_rates: columns+=list(PARAMS)
+    components=scoring_components(settings.scoring_model)
+    if details: columns+=components
+    if show_rates: columns+=[k for k in PARAMS if k!="other_per_app" or settings.scoring_model=="residual"]
     names={"player":"Player","pos":"Pos","team_code":"Club","appearances":"Apps","price":"£m","overridden":"Edited",**LABELS,
            "goal_points_per_team_goal":"G+A pts / goal","p60":"60+ rate","defcon_rate":"Defcon rate",
            "concession_rate":"Deduction / GA","save_points_per_xga":"Save pts / xGA","other_per_app":"Other incl. baseline saves / app",
@@ -668,15 +803,30 @@ def render_player_projections(d, season, ratings, baseline, previous=None):
         st.caption(f"{selected.availability} · Recent appearances {selected['Recent apps']} · Last played GW {selected.last_app_gw if pd.notna(selected.last_app_gw) else '—'} · Previous-season appearances {selected.previous_apps}")
         if selected.news: st.info(selected.news)
         q["Opponent"]=q.opponent_code+" ("+q.venue+")"
-        detail_cols=["gameweek","Opponent","xg","xga","clean_sheet","conditional_xp","manual_excluded","xp",*COMPONENTS]
+        detail_cols=["gameweek","Opponent","xg","xga","clean_sheet","conditional_xp","manual_excluded","xp",*components]
+        if settings.scoring_model=="events":
+            detail_cols+=["attack_return_probability","earned_cs_probability"]
         if selected.pos=="GK" and settings.keeper_model=="matchup":
-            detail_cols+=["keeper_expected_saves","keeper_bonus_xp","keeper_save_source"]
+            detail_cols+=["keeper_expected_saves","keeper_save_source"]
+            if settings.scoring_model=="residual": detail_cols+=["keeper_bonus_xp"]
         view=q[detail_cols].rename(columns={"gameweek":"GW","xg":"Team xG","xga":"Team xGA","clean_sheet":"Team CS","conditional_xp":"Conditional xP","manual_excluded":"Excluded",
-                                            "keeper_expected_saves":"Expected saves","keeper_bonus_xp":"Bonus (in Other)","keeper_save_source":"Save model",**LABELS})
+                                            "keeper_expected_saves":"Expected saves","keeper_bonus_xp":"Bonus (in Other)","keeper_save_source":"Save model",
+                                            "attack_return_probability":"P(G or A)","earned_cs_probability":"P(earned CS)",**LABELS})
         fmt={k:"{:.2f}" for k in ["Team xG","Team xGA","Total xP","Conditional xP",*[LABELS[x] for x in COMPONENTS]]}
         fmt["Team CS"]="{:.1%}"
+        fmt.update({k:"{:.1%}" for k in ["P(G or A)","P(earned CS)"] if k in view})
         fmt.update({k:"{:.2f}" for k in ["Expected saves","Bonus (in Other)"] if k in view})
         st.dataframe(view.style.format(fmt,na_rep="—"),hide_index=True,width="stretch")
+        if settings.scoring_model=="events":
+            with st.expander("Conditional bonus rates for this player"):
+                labels={"00":"Neither attacking return nor earned CS","10":"Attacking return only",
+                        "01":"Earned clean sheet only","11":"Both"}
+                states=["00","10"] if selected.pos=="FWD" else ["00","10","01","11"]
+                bonus_table=pd.DataFrame({"Historical return state":[labels[k] for k in states],
+                    "Expected bonus if state occurs":[float(q.iloc[0]["bonus_"+k]) for k in states]})
+                st.dataframe(bonus_table.style.format({"Expected bonus if state occurs":"{:.3f}"}),
+                             hide_index=True,width="stretch")
+                st.caption("Position-shrunk historical averages, including zero-bonus appearances, not guaranteed bonus awards.")
     with st.expander("How projections are calculated"):
         st.markdown("""
 - **Appearance:** 1 + historical fraction of appearances lasting 60+ minutes.
@@ -685,7 +835,10 @@ def render_player_projections(d, season, ratings, baseline, previous=None):
 - **Defcon:** 2 × historical probability of reaching the position-specific threshold (10 for DEF, 12 for MID/FWD).
 - **Concessions:** DEF retains the historical deduction rate times xGA. Revised GK uses the expected one-point deduction for every two goals under a Poisson goal count.
 - **Saves:** revised GK fits separate opponent-adjusted team save counts, then computes expected points for every three saves under a Poisson count. Blend with historical save points using the configured weight. The legacy model uses save points per xGA.
-- **Other:** revised GK predicts bonus conditional on clean sheet probability, then adds the regularized remaining historical points. Other includes modeled bonus, not a second copy of it. Outfield players and legacy keepers retain the historical residual. Existing GK numeric overrides use their original formulas.
+- **Bonus (explicit model):** estimate average bonus for four historical states (attacking return or none, earned clean sheet or none), shrink each player toward their position using at least 10 pseudo-appearances, then weight these means by the projected probabilities. Goal/assist return probability uses a Poisson event-count approximation and player goals-to-assists mix; earned CS is the 60+ fraction times team clean sheet probability (zero for FWD). The two events are assumed independent. Bonus without either event is learned from actual matches, including rare bonus awards.
+- **Cards, own goals and penalty misses (explicit model):** historical events per appearance, regularized by position, times the FPL deduction. Red cards replace same-match yellow deductions.
+- **Penalty saves (explicit model):** five points times the observed league-wide GK penalty saves per 90, scaled by historical appearance exposure. Penalties faced are not recorded; a keeper saving one penalty in a small sample is not enough evidence to project a higher opportunity rate. Missing event data is not recovered through a residual.
+- **Other (previous model only):** the original historical residual, including bonus. Its override is preserved but ignored in explicit scoring. No unexplained points are projected in explicit mode.
 
-Zero-minute games are excluded from player rates. Goal/assist and concession rates shrink using full-90 equivalents; defcon, saves and other rates use appearance equivalents. The attacking prior combines positional averages and qualifying prior-season player history matched by permanent code and position. Current-season data alone decides 60+ and defcon rates. Status filtering is not a probabilistic availability model. Manual gameweek exclusions override only the selected fixtures. The team model is independent.
+Zero-minute games are excluded from player rates. Goal/assist and concession rates shrink using full-90 equivalents; defcon, saves and event rates use appearance equivalents. The attacking prior combines positional averages and qualifying prior-season player history matched by permanent code and position. Current-season data alone decides 60+ and defcon rates. Status filtering is not a probabilistic availability model. Manual gameweek exclusions override only the selected fixtures. The team model is independent.
 """)
