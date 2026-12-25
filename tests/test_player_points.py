@@ -88,7 +88,7 @@ class RevisedPlayerPointsTests(unittest.TestCase):
             goals_conceded=[0,2],saves=[3,6],total_points=[7,3],expected_goals=0.,expected_assists=0.)
         matches=matches.assign(home_xg=[1.,2.,1.],away_xg=[1.,1.,1.])
         for weight in [0,1]:
-            rates=build_player_rates(players,rows,matches,settings=PlayerSettings(0,0,0,weight))
+            rates=build_player_rates(players,rows,matches,settings=PlayerSettings(0,0,0,weight,"legacy"))
             x=rates.iloc[0]
             self.assertAlmostEqual(x.save_points_per_app,1.5)
             self.assertAlmostEqual(x.save_points_per_xga,1)
@@ -96,6 +96,46 @@ class RevisedPlayerPointsTests(unittest.TestCase):
             p=project_player_fixtures(effective_rates(rates,{},"2026-27"),proj.assign(xga=3.))
             self.assertAlmostEqual(p.iloc[0].other_xp,0.)
             self.assertAlmostEqual(p.iloc[0].save_xp,1.5 if weight==0 else 3.)
+
+    def test_revised_keeper_poisson_scoring_and_overrides(self):
+        from fpl.player_points import PlayerSettings,expected_save_points,expected_concession_points
+        from scipy.stats import poisson
+        from dataclasses import replace
+        self.assertEqual(PlayerSettings().keeper_model,"matchup")
+        k=np.arange(100)
+        np.testing.assert_allclose(expected_save_points([0,3]),[0,np.sum((k//3)*poisson.pmf(k,3))])
+        np.testing.assert_allclose(expected_concession_points([0,3]),[0,-np.sum((k//2)*poisson.pmf(k,3))])
+        players,rows,matches,proj=sample()
+        players=players.iloc[:1].assign(position=1)
+        rows=rows.iloc[:2].assign(minutes=90,goals_scored=0,assists=0,clean_sheets=[1,0],
+            goals_conceded=[0,2],saves=[3,6],bonus=[3,0],total_points=[10,3],
+            expected_goals=0.,expected_assists=0.)
+        matches=matches.assign(home_xg=[1.,2.,1.],away_xg=[1.,1.,1.])
+        settings=PlayerSettings(0,0,0,1)
+        rates=build_player_rates(players,rows,matches,settings=settings)
+        proj=proj.assign(opponent_id=2)
+        def score(r,overrides={}):
+            return project_player_fixtures(effective_rates(r,overrides,"2026-27"),proj).iloc[0]
+        # Two matches are not enough for the save-volume fit.
+        self.assertAlmostEqual(score(rates).save_xp,1.5)
+        rates.attrs["keeper_save_model"]={"baseline":3.,"home_advantage":0.,
+            "attack":{1:1.,2:1.},"concession":{1:1.,2:1.}}
+        x=score(rates)
+        self.assertAlmostEqual(x.keeper_expected_saves,3.)
+        self.assertAlmostEqual(x.save_xp,expected_save_points(3))
+        self.assertAlmostEqual(x.conceded_xp,expected_concession_points(1))
+        self.assertAlmostEqual(x.other_xp,3*np.exp(-1))
+        self.assertAlmostEqual(x.keeper_bonus_xp,x.other_xp)
+        self.assertAlmostEqual(x.xp,2+4*np.exp(-1)+x.save_xp+x.conceded_xp+x.other_xp)
+        y=score(rates,{("2026-27",1):{"concession_rate":.4,"save_points_per_xga":.6,"other_per_app":4.}})
+        self.assertAlmostEqual(y.conceded_xp,-.4)
+        self.assertAlmostEqual(y.save_xp,.6)
+        self.assertAlmostEqual(y.other_xp,2.5)
+        old=build_player_rates(players,rows,matches,settings=replace(settings,keeper_model="legacy"))
+        self.assertAlmostEqual(score(old).save_xp,1.)
+        missing=build_player_rates(players,rows.drop(columns="saves"),matches,settings=settings)
+        self.assertEqual(score(missing).save_xp,0.)
+        self.assertEqual(score(missing).keeper_save_source,"Combined historical Other")
 
     def test_availability_and_manual_exclusion(self):
         players,rows,matches,proj=sample()
