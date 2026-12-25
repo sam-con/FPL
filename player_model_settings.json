@@ -2,5 +2,7 @@
   "xg_weight": 0.75,
   "previous_weight": 0.5,
   "prior_matches": 5.0,
-  "save_weight": 1.0
+  "save_weight": 1.0,
+  "keeper_model": "matchup",
+  "scoring_model": "events"
 }
