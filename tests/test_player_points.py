@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 import pandas as pd
 from fpl.player_points import (build_player_rates,effective_rates,project_player_fixtures,
-                               summarize_player_fixtures,override_frame,parse_overrides)
+                               summarize_player_fixtures,override_frame,parse_overrides,PlayerSettings,COMPONENTS,scoring_history)
 
 def sample():
     players=pd.DataFrame([dict(player_id=1,team_id=1,name="Test Defender",web_name="Def",position=2,price=5.,status="a"),
@@ -21,7 +21,7 @@ def sample():
 class PlayerPointsTests(unittest.TestCase):
     def test_appearance_rates_and_components(self):
         players,rows,matches,proj=sample()
-        rates=build_player_rates(players,rows,matches,prior=0)
+        rates=build_player_rates(players,rows,matches,settings=PlayerSettings(prior_matches=0,scoring_model="residual"))
         d=rates.loc[rates.player_id.eq(1)].iloc[0]
         self.assertEqual(d.appearances,2)
         self.assertAlmostEqual(d.goal_points_per_team_goal,3)
@@ -88,7 +88,7 @@ class RevisedPlayerPointsTests(unittest.TestCase):
             goals_conceded=[0,2],saves=[3,6],total_points=[7,3],expected_goals=0.,expected_assists=0.)
         matches=matches.assign(home_xg=[1.,2.,1.],away_xg=[1.,1.,1.])
         for weight in [0,1]:
-            rates=build_player_rates(players,rows,matches,settings=PlayerSettings(0,0,0,weight,"legacy"))
+            rates=build_player_rates(players,rows,matches,settings=PlayerSettings(0,0,0,weight,"legacy","residual"))
             x=rates.iloc[0]
             self.assertAlmostEqual(x.save_points_per_app,1.5)
             self.assertAlmostEqual(x.save_points_per_xga,1)
@@ -111,7 +111,7 @@ class RevisedPlayerPointsTests(unittest.TestCase):
             goals_conceded=[0,2],saves=[3,6],bonus=[3,0],total_points=[10,3],
             expected_goals=0.,expected_assists=0.)
         matches=matches.assign(home_xg=[1.,2.,1.],away_xg=[1.,1.,1.])
-        settings=PlayerSettings(0,0,0,1)
+        settings=PlayerSettings(0,0,0,1,scoring_model="residual")
         rates=build_player_rates(players,rows,matches,settings=settings)
         proj=proj.assign(opponent_id=2)
         def score(r,overrides={}):
@@ -160,5 +160,74 @@ class RevisedPlayerPointsTests(unittest.TestCase):
         self.assertTrue(p.loc[p.player_id.eq(1),"xp"].gt(0).all())
         with self.assertRaises(ValueError):
             parse_overrides(pd.DataFrame([{"season":"2030-31","player_id":1,"excluded_gameweeks":"17;99"}]))
+
+class ExplicitEventsTests(unittest.TestCase):
+    def test_conditional_bonus_and_no_residual(self):
+        players,rows,matches,proj=sample()
+        players=players.iloc[:1]
+        matches=pd.concat([matches.iloc[:1].assign(fixture_id=i) for i in range(1,5)],ignore_index=True)
+        matches["away_goals"]=[1,1,0,0]
+        rows=pd.DataFrame([dict(player_id=1,team_id=1,fixture_id=i,minutes=90,
+            goals_scored=ar,assists=0,clean_sheets=cs,goals_conceded=0 if cs else 1,
+            defensive_contribution=0,bonus=b,yellow_cards=int(i==1),red_cards=int(i==1),
+            own_goals=0,penalties_saved=0,penalties_missed=0,
+            total_points=100) for i,(ar,cs,b) in enumerate([(0,0,0),(1,0,2),(0,1,1),(1,1,3)],1)])
+        rates=build_player_rates(players,rows,matches,settings=PlayerSettings(xg_weight=0,prior_matches=0))
+        a=rates.iloc[0]
+        self.assertEqual(a.scoring_model,"events")
+        self.assertEqual([a.bonus_00,a.bonus_10,a.bonus_01,a.bonus_11],[0,2,1,3])
+        r=effective_rates(rates,{("2030-31",1):{"other_per_app":20}},"2030-31")
+        x=project_player_fixtures(r,proj.assign(xg=0,clean_sheet=0)).iloc[0]
+        self.assertEqual(x.bonus_xp,0)
+        self.assertEqual(x.other_xp,0)
+        self.assertEqual(x.yellow_card_xp,0)
+        self.assertAlmostEqual(x.red_card_xp,-.75)
+        self.assertAlmostEqual(x.xp,x[COMPONENTS].sum())
+        y=project_player_fixtures(r,proj.assign(xg=2,clean_sheet=1)).iloc[0]
+        self.assertGreater(y.bonus_xp,x.bonus_xp)
+        self.assertAlmostEqual(y.bonus_xp,1+2*y.attack_return_probability)
+        self.assertEqual(y.earned_cs_probability,1)
+        self.assertFalse(r.iloc[0].overridden)
+        z=project_player_fixtures(effective_rates(rates,{("2030-31",1):{"excluded_gameweeks":(17,)}},"2030-31"),proj)
+        self.assertTrue(z[COMPONENTS].eq(0).all().all())
+
+    def test_forward_does_not_earn_cs_and_unknown_events(self):
+        players,rows,matches,proj=sample()
+        players=players.iloc[:1].assign(position=4)
+        rates=build_player_rates(players,rows,matches)
+        p=project_player_fixtures(effective_rates(rates,{},"2030-31"),proj)
+        self.assertTrue(p.earned_cs_probability.eq(0).all())
+        self.assertTrue(p.bonus_xp.eq(0).all())
+        self.assertTrue(p.other_xp.eq(0).all())
+        self.assertEqual(rates.attrs["event_coverage"]["bonus"],0)
+
+    def test_penalty_save_opportunity_is_pooled(self):
+        players,rows,matches,proj=sample()
+        players=players.assign(position=1)
+        rows=rows.iloc[:2].assign(minutes=90,goals_scored=0,assists=0,
+            clean_sheets=[1,0],goals_conceded=[0,2],saves=[3,6],bonus=[0,0],
+            yellow_cards=0,red_cards=0,own_goals=0,penalties_saved=[1,0],
+            penalties_missed=0,total_points=[12,3])
+        rows=pd.concat([rows,rows.assign(player_id=2,penalties_saved=0)],ignore_index=True)
+        r=build_player_rates(players,rows,matches)
+        self.assertAlmostEqual(r.iloc[0].event_penalties_saved,.25)
+        self.assertAlmostEqual(r.iloc[1].event_penalties_saved,.25)
+
+    def test_rare_event_and_save_fallback(self):
+        players,rows,matches,proj=sample()
+        players=players.iloc[:1].assign(position=1)
+        rows=rows.iloc[:2].assign(minutes=90,goals_scored=0,assists=0,
+            clean_sheets=[1,0],goals_conceded=[0,2],saves=[3,6],bonus=[2,0],
+            yellow_cards=[0,1],red_cards=0,own_goals=0,penalties_saved=[1,0],
+            penalties_missed=0,total_points=[14,2])
+        h=scoring_history(players,rows,matches)
+        self.assertTrue(h.actual_unexplained.eq(0).all())
+        r=build_player_rates(players,rows,matches)
+        x=project_player_fixtures(effective_rates(r,{},"2030-31"),proj).iloc[0]
+        self.assertAlmostEqual(x.save_xp,1.5)
+        self.assertAlmostEqual(x.penalty_save_xp,2.5)
+        self.assertAlmostEqual(x.yellow_card_xp,-.5)
+        self.assertAlmostEqual(x.bonus_xp,2*x.earned_cs_probability)
+        self.assertEqual(x.other_xp,0)
 
 if __name__=="__main__": unittest.main()
