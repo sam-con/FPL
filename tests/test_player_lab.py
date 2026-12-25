@@ -17,7 +17,7 @@ def test_dataset():
         for club,gs,ga in [(f.home_team_id,f.home_goals,f.away_goals),(f.away_team_id,f.away_goals,f.home_goals)]:
             rows.append(dict(player_id=club,team_id=club,fixture_id=f.fixture_id,minutes=90,goals_scored=gs,assists=0,
                  clean_sheets=int(ga==0),goals_conceded=ga,total_points=2+5*gs+int(ga==0),
-                 defensive_contribution=1,expected_goals=max(gs,.1),expected_assists=.1,saves=0))
+                 defensive_contribution=1,expected_goals=max(gs,.1),expected_assists=.1,saves=0,bonus=0,yellow_cards=0,red_cards=0,own_goals=0,penalties_saved=0,penalties_missed=0))
     data["players"]=pd.DataFrame(players)
     data["player_matches"]=pd.DataFrame(rows)
     return data
@@ -26,7 +26,7 @@ class PlayerLabTests(unittest.TestCase):
     def test_rolling_comparison_no_future_player_data(self):
         data=test_dataset()
         settings=Settings(opponent_adjusted=True)
-        variants={"old":PlayerSettings(0,0,5,0),"new":PlayerSettings()}
+        variants={"old":PlayerSettings(0,0,5,0,scoring_model="residual"),"new":PlayerSettings()}
         p=rolling_player_backtest(data,"DEMO",settings,variants,min_matches=10)
         self.assertFalse(p.empty)
         self.assertEqual(p.groupby("model").size().nunique(),1)
@@ -37,6 +37,8 @@ class PlayerLabTests(unittest.TestCase):
         changed["player_matches"]=data["player_matches"].copy()
         mask=changed["player_matches"].fixture_id.isin(first_fixtures)
         changed["player_matches"].loc[mask,"goals_scored"]+=10
+        changed["player_matches"].loc[mask,"bonus"]=3
+        changed["player_matches"].loc[mask,"red_cards"]=1
         q=rolling_player_backtest(changed,"DEMO",settings,variants,min_matches=10)
         keys=["player_id","fixture_id","model"]
         a=p[p.gameweek.eq(first)].sort_values(keys)
