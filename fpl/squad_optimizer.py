@@ -21,6 +21,9 @@ MIN_START = {"GK":1, "DEF":3, "MID":2, "FWD":1}
 MAX_START = {"GK":1, "DEF":5, "MID":5, "FWD":3}
 FORMATIONS = tuple((d,m,10-d-m) for d in range(3,6) for m in range(2,6)
                    if 1 <= 10-d-m <= 3)
+KEEPER_STRATEGIES={"auto":"Optimize automatically",
+                   "one":"One eligible starter + cheap reserve-only keeper",
+                   "two":"Two eligible keepers (rotation allowed)"}
 
 
 @dataclass
@@ -62,8 +65,10 @@ def prepare_pool(rates, forecasts, teams, gws, *, min_apps=3, min_recent=3,
     manual exclusions, user overrides, saves and defcon are already applied.
     Missing xP for any scheduled fixture excludes that player rather than
     allowing an unknown projection to masquerade as a zero-point blank.
-    Explicitly required players bypass appearance/availability screens, but
-    must still have valid squad metadata and fixture projections.
+    Cheap goalkeepers may be owned without passing starter eligibility or
+    having projections. They are strictly reserve-only and never score.
+    Explicitly required players bypass screens but still need valid projections
+    to start.
     """
     gws=list(gws)
     pool=rates.copy()
@@ -75,9 +80,10 @@ def prepare_pool(rates, forecasts, teams, gws, *, min_apps=3, min_recent=3,
     if hide_unavailable: eligible &= ~pool.unavailable.astype(bool)
     if exclude_doubtful:
         eligible &= ~pool.status.eq("d") & ~pool.chance_next.lt(100)
+    pool["starter_eligible"]=eligible | pool.player_id.isin(required_ids)
     pool=pool.loc[pool.pos.isin(POSITIONS) &
                   pd.to_numeric(pool.price,errors="coerce").gt(0) &
-                  (eligible | pool.player_id.isin(required_ids))].copy()
+                  (pool.starter_eligible | pool.pos.eq("GK"))].copy()
     if forecasts.empty or pool.empty: return pool.iloc[0:0]
     f=forecasts.loc[forecasts.gameweek.isin(gws)].copy()
     if f.empty: return pool.iloc[0:0]
@@ -99,14 +105,22 @@ def prepare_pool(rates, forecasts, teams, gws, *, min_apps=3, min_recent=3,
         observed=pool.player_id.map(at.n).fillna(0)
         all_valid &= (n.eq(0) | (observed.eq(n) & np.isfinite(score)))
         pool[f"GW{gw}"]=score.where(n.gt(0),0.)
-    # Do not invent a projection for a player with no fixture anywhere in
-    # the window; a whole-season blank still appears in the schedule warning.
-    return pool.loc[all_valid & scheduled.gt(0)].reset_index(drop=True)
+    starter=pool.starter_eligible & all_valid & scheduled.gt(0)
+    pool["reserve_only"]=pool.pos.eq("GK") & ~starter
+    # Zero is an optimizer placeholder only, never a predicted appearance.
+    pool.loc[pool.reserve_only,[f"GW{gw}" for gw in gws]]=0.
+    return pool.loc[starter | pool.reserve_only].drop(columns="starter_eligible").reset_index(drop=True)
 
 
-def _valid_squad(squad,budget_units):
+def _reserve_only(squad):
+    return squad.get("reserve_only",pd.Series(False,index=squad.index)).fillna(False).astype(bool)
+
+def _valid_squad(squad,budget_units,keeper_strategy="auto"):
+    starters=int((squad.pos.eq("GK") & ~_reserve_only(squad)).sum())
+    need={"auto":{1,2},"one":{1},"two":{2}}[keeper_strategy]
     return (len(squad)==15 and not squad.player_id.duplicated().any() and
             squad.pos.value_counts().to_dict()==POSITIONS and
+            starters in need and not (_reserve_only(squad)&squad.pos.ne("GK")).any() and
             squad.groupby("team_code").size().max()<=3 and
             int(np.rint(squad.price.to_numpy(float)*10).sum())<=budget_units)
 
@@ -120,7 +134,8 @@ def _weekly_lineups(squad,gws):
         field=f"GW{gw}"
         ranks={p:s.loc[s.pos.eq(p)].sort_values([field,"player_id"],ascending=[False,True])
                for p in POSITIONS}
-        keeper=ranks["GK"].head(1)
+        keeper=ranks["GK"].loc[~_reserve_only(ranks["GK"])].head(1)
+        if keeper.empty: raise ValueError("At least one starting-eligible goalkeeper is required.")
         best=None
         for d,m,f in FORMATIONS:
             starters=pd.concat([keeper,ranks["DEF"].head(d),ranks["MID"].head(m),ranks["FWD"].head(f)])
@@ -145,15 +160,17 @@ def _weekly_lineups(squad,gws):
                 x=float(getattr(r,field)); start=role=="XI"
                 cap=start and r.player_id==captain.player_id
                 vc=start and r.player_id==vice.player_id
+                backup=bool(getattr(r,"reserve_only",False))
                 lineups.append(dict(gameweek=gw,player_id=r.player_id,player=r.player,pos=r.pos,
                                     team_code=r.team_code,price=r.price,
-                                    role=("Captain" if cap else "Vice" if vc else role if role!="Bench" else f"Bench {i}"),
+                                    role=("Reserve only" if backup else "Captain" if cap else "Vice" if vc else role if role!="Bench" else f"Bench {i}"),
+                                    reserve_only=backup,
                                     starter=start,captain=cap,vice=vc,xp=x,
                                     counted_xp=x*(2 if cap else 1) if start else 0.))
     return pd.DataFrame(weekly),pd.DataFrame(lineups)
 
 
-def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit,required_ids=()):
+def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit,required_ids=(),keeper_strategy="auto"):
     """Maximize reserve depth while keeping every starter and required player.
 
     This is a small secondary MILP only when a slot was never used. It cannot
@@ -171,6 +188,10 @@ def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit,require
     rows=[];lo=[];hi=[]
     for pos,num in needs.items():
         rows.append(candidates.pos.eq(pos).to_numpy(float));lo.append(num);hi.append(num)
+    fixed_gk=int((fixed.pos.eq("GK") & ~_reserve_only(fixed)).sum())
+    gl,gu={"auto":(1,2),"one":(1,1),"two":(2,2)}[keeper_strategy]
+    rows.append((candidates.pos.eq("GK") & ~_reserve_only(candidates)).to_numpy(float))
+    lo.append(gl-fixed_gk);hi.append(gu-fixed_gk)
     for club in candidates.team_code.unique():
         rows.append(candidates.team_code.eq(club).to_numpy(float));lo.append(0);hi.append(3-int(fixed.team_code.eq(club).sum()))
     rows.append(np.rint(candidates.price.to_numpy(float)*10));lo.append(0)
@@ -182,7 +203,7 @@ def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit,require
              options={"time_limit":min(float(time_limit),1.),"mip_rel_gap":0.})
     if sol.x is None: return squad
     candidate=pd.concat([fixed,candidates.loc[np.asarray(sol.x)>.5]],ignore_index=True)
-    if not _valid_squad(candidate,budget_units): return squad
+    if not _valid_squad(candidate,budget_units,keeper_strategy): return squad
     # If timed out, don't accept a shallower bench than the first solution.
     old=squad.loc[~squad.player_id.isin(used),[f"GW{w}" for w in gws]].to_numpy().sum()
     new=candidate.loc[~candidate.player_id.isin(used),[f"GW{w}" for w in gws]].to_numpy().sum()
@@ -190,7 +211,7 @@ def _improve_unused_bench(pool,squad,lineups,gws,budget_units,time_limit,require
 
 
 def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
-                   required_ids=(),excluded_ids=()):
+                   required_ids=(),excluded_ids=(),keeper_strategy="auto"):
     """Maximize summed weekly XI xP + weekly captain, with fixed 15-player squad.
 
     x[i] binary: squad membership; y[w,i], c[w,i] continuous in [0,1],
@@ -208,6 +229,7 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
     if not np.isfinite(budget) or budget<=0: raise ValueError("Budget must be positive.")
     if not np.isfinite(time_limit) or time_limit<=0: raise ValueError("Search time must be positive.")
     if not np.isfinite(relative_gap) or not 0<=relative_gap<1: raise ValueError("Invalid relative gap.")
+    if keeper_strategy not in KEEPER_STRATEGIES: raise ValueError("Invalid goalkeeper strategy.")
     required_ids,excluded_ids=set(required_ids),set(excluded_ids)
     if required_ids & excluded_ids:
         raise ValueError("A player cannot be both required and excluded.")
@@ -219,6 +241,11 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
     # Remove exclusions before both solves; the bench improvement cannot
     # reintroduce any of them.
     p=p.loc[~p.player_id.isin(excluded_ids)].reset_index(drop=True)
+    p["reserve_only"]=_reserve_only(p)
+    if (p.reserve_only & p.pos.ne("GK")).any():
+        raise ValueError("Only goalkeepers can be reserve-only.")
+    # Backup keepers without history are allowed but can never earn points.
+    p.loc[p.reserve_only,fields]=0.
     vals=p[fields].apply(pd.to_numeric,errors="coerce").to_numpy(float)
     prices=pd.to_numeric(p.price,errors="coerce").to_numpy(float)
     valid=np.isfinite(vals).all(axis=1)&np.isfinite(prices)&(prices>0)&p.pos.isin(POSITIONS).to_numpy()&p.team_code.notna().to_numpy()
@@ -243,6 +270,12 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
     for pos,need in POSITIONS.items():
         if p.pos.eq(pos).sum()<need:
             raise ValueError(f"Not enough eligible {pos} players (need {need}). Lower the appearance filters or include flagged players.")
+    starting_gk=p.pos.eq("GK") & ~p.reserve_only
+    gl,gu={"auto":(1,2),"one":(1,1),"two":(2,2)}[keeper_strategy]
+    if starting_gk.sum()<gl:
+        raise ValueError(f"Not enough starting-eligible goalkeepers (need {gl}). Lower the appearance filters or change goalkeeper strategy.")
+    if keeper_strategy=="one" and not p.reserve_only.any():
+        raise ValueError("No reserve-only goalkeepers available with these selections.")
     n=len(p); h=len(gws); width=n*(1+2*h); ix=np.arange(n)
     ri=[];ci=[];av=[];lower=[];upper=[]
     def add(cols,coeff,lo,hi):
@@ -250,11 +283,15 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
         ri.extend([len(lower)]*len(cols)); ci.extend(cols.tolist()); av.extend(v.tolist())
         lower.append(lo);upper.append(hi)
     for pos,need in POSITIONS.items(): add(ix[p.pos.eq(pos)],1,need,need)
+    add(ix[starting_gk],1,gl,gu)
     for club in sorted(p.team_code.unique()): add(ix[p.team_code.eq(club)],1,0,3)
     add(ix,units,0,budget_units)
     profit=np.zeros(width)
+    upper_bounds=np.ones(width)
     for w in range(h):
         y=ix+n*(1+2*w); c=ix+n*(2+2*w)
+        upper_bounds[y[p.reserve_only]]=0.
+        upper_bounds[c[p.reserve_only]]=0.
         profit[y]=vals[:,w];profit[c]=vals[:,w]
         for i in range(n):
             add([ix[i],y[i]],[-1,1],-np.inf,0)
@@ -265,7 +302,7 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
     integ=np.zeros(width,dtype=np.uint8); integ[:n]=1
     lower_bounds=np.zeros(width)
     lower_bounds[ix[p.player_id.isin(required_ids)]]=1.
-    sol=milp(-profit,integrality=integ,bounds=Bounds(lower_bounds,np.ones(width)),
+    sol=milp(-profit,integrality=integ,bounds=Bounds(lower_bounds,upper_bounds),
              constraints=LinearConstraint(mat,np.asarray(lower,float),np.asarray(upper,float)),
              options={"time_limit":float(time_limit),"mip_rel_gap":float(relative_gap)})
     if sol.x is None:
@@ -273,17 +310,29 @@ def optimize_squad(pool,gws,budget,*,time_limit=30.,relative_gap=0.,
             raise ValueError("No legal squad fits this budget, eligibility filters and player constraints. Increase the budget or relax the filters or player constraints.")
         raise RuntimeError(f"No feasible squad found. Try more search time or relax the filters. ({sol.message})")
     squad=p.loc[np.asarray(sol.x[:n])>.5].copy()
-    if not _valid_squad(squad,budget_units) or not required_ids<=set(squad.player_id):
+    if not _valid_squad(squad,budget_units,keeper_strategy) or not required_ids<=set(squad.player_id):
         raise RuntimeError("Solver returned an invalid squad; no result displayed.")
     # Independently reconstruct and verify the actual scoring lineups, rather
     # than showing fractional decisions on the solver's relaxed auxiliaries.
     weekly,lineups=_weekly_lineups(squad,gws)
     # Spend any remaining search time on improving players never selected.
     # Existing XI members are locked, so the primary objective cannot worsen.
-    improved=_improve_unused_bench(p,squad,lineups,gws,budget_units,time_limit-(perf_counter()-t0),required_ids)
+    improved=_improve_unused_bench(p,squad,lineups,gws,budget_units,time_limit-(perf_counter()-t0),required_ids,keeper_strategy)
     iw,il=_weekly_lineups(improved,gws)
     if float(iw.total_xp.sum())>=float(weekly.total_xp.sum())-1e-8:
         squad,weekly,lineups=improved,iw,il
+    # A non-playing, unrequired GK has no depth or scoring value in this
+    # objective. Prefer the cheapest legal one without disturbing the XI.
+    backup=squad.loc[squad.reserve_only & ~squad.player_id.isin(required_ids)]
+    if len(backup)==1:
+        other=squad.loc[~squad.player_id.isin(backup.player_id)]
+        choices=p.loc[p.reserve_only & ~p.player_id.isin(other.player_id)].sort_values(["price","player_id"])
+        for idx in choices.index:
+            candidate=pd.concat([other,p.loc[[idx]]],ignore_index=True)
+            if _valid_squad(candidate,budget_units,keeper_strategy):
+                squad=candidate
+                weekly,lineups=_weekly_lineups(squad,gws)
+                break
     selected=set(squad.player_id)
     if not required_ids<=selected or selected & excluded_ids:
         raise RuntimeError("Solver returned a squad violating player constraints; no result displayed.")
@@ -347,10 +396,14 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
     budget=float(c.number_input("Budget (£m)",min_value=1.,max_value=300.,value=102.8,step=.1,format="%.1f",key="opt_budget"))
     gws=list(range(start,start+horizon))
     st.caption(f"GW{start}–{gws[-1]} · current purchase prices · no transfers or chips")
+    keeper_strategy=st.selectbox("Goalkeeper strategy",list(KEEPER_STRATEGIES),format_func=KEEPER_STRATEGIES.get,
+                                 key="opt_keeper_strategy",
+                                 help="Automatically allow one starting keeper with a cheap reserve, or two starting-eligible keepers with weekly rotation. Reserve-only keepers earn no points and cannot start.")
     with st.expander("Availability filters and search settings"):
         st.caption("These are eligibility screens, not predicted minutes or future injury-return dates. Lower the filters to consider more rotation players.")
+        st.caption("Goalkeepers who fail these screens remain available as non-playing reserve-only picks. At least one keeper must pass the screens or be explicitly required with valid projections.")
         hide=st.checkbox("Exclude currently unavailable players",value=True,key="opt_hide",
-                         help="Injured, suspended, unavailable or 0% next-round chance are excluded for the whole window. Disable to consider future returns; manually exclude individual GWs in Player projections.")
+                         help="Exclude injured, suspended, unavailable or 0% next-round chance from the XI-eligible pool. Cheap goalkeepers may still be selected as reserve-only. Disable to consider future returns.")
         doubt=st.checkbox("Exclude flagged / doubtful players",value=False,key="opt_doubt",
                           help="Exclude FPL doubtful status or a reported next-round chance below 100%.")
         min_apps=int(st.number_input("Minimum historical appearances",0,38,3,1,key="opt_min_apps"))
@@ -382,7 +435,7 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
                                 key=required_key,help="These players must be owned, but the optimizer can bench them in any week.")
         excluded=st.multiselect("Exclude from squad",player_options,format_func=labels.get,
                                 key=excluded_key,help="These players cannot appear anywhere in the optimized squad.")
-        st.caption("Required players bypass the appearance and availability filters, but still need valid projections. All squad, club and budget rules still apply.")
+        st.caption("Required players bypass appearance and availability filters, but still need valid projections to start. A required keeper without projections may be reserve-only. All squad, club and budget rules still apply.")
     required=tuple(sorted(required))
     excluded=tuple(sorted(excluded))
     if set(required)&set(excluded):
@@ -397,7 +450,7 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
         st.info("There are no scheduled fixtures to optimize in this period."); return
     # Include all parameters that can affect a result. Clicking a weekly detail
     # selector is cheap; changing inputs never masquerades as a new solve.
-    fingerprint=(season,version,tuple(gws),budget,hide,doubt,min_apps,min_recent,seconds,required,excluded,
+    fingerprint=(season,version,tuple(gws),budget,hide,doubt,min_apps,min_recent,seconds,required,excluded,keeper_strategy,
                  repr(team_settings),repr(settings),repr(sorted(overrides.items())))
     if st.button("Optimize squad",type="primary",key="opt_run"):
         st.session_state.pop("opt_result",None)
@@ -416,7 +469,7 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
                                      ", ".join(labels[pid] for pid in sorted(missing))+
                                      ". Review their history or manual overrides on Player projections.")
                 result=optimize_squad(pool,gws,budget,time_limit=seconds,
-                                      required_ids=required,excluded_ids=excluded)
+                                      required_ids=required,excluded_ids=excluded,keeper_strategy=keeper_strategy)
                 fixture_labels=(teams.assign(label=teams.opponent_code+" ("+teams.venue+")")
                                 .sort_values("kickoff_time").groupby(["team_code","gameweek"]).label
                                 .agg(" / ".join).to_dict())
@@ -433,7 +486,7 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
     else:
         st.success(res.status)
     gap_text=f" · remaining gap ≤ {max(0,res.upper_bound-res.total_xp):.3f} xP ({res.gap:.2%})" if np.isfinite(res.gap) else " · no optimality bound available"
-    st.caption(f"{res.candidate_count} eligible candidates · {res.seconds:.1f}s search{gap_text}")
+    st.caption(f"{res.candidate_count} squad candidates (including reserve-only GKs) · {res.seconds:.1f}s search{gap_text}")
     if required:
         st.caption("Required: "+", ".join(labels[pid] for pid in required))
     if excluded:
@@ -448,9 +501,12 @@ def render_squad_optimizer(d,season,ratings,baseline,previous,team_settings,vers
     overview=res.squad[["player","pos","team_code","price","starts","captaincies","all_fixture_xp","counted_xp","availability","recent_apps"]].rename(columns={
         "player":"Player","pos":"Pos","team_code":"Club","price":"£m","starts":"Starts","captaincies":"Captains",
         "all_fixture_xp":"All-fixture xP","counted_xp":"Counted xP","availability":"Status","recent_apps":"Recent apps"})
-    st.dataframe(overview.style.format({"£m":"{:.1f}","All-fixture xP":"{:.2f}","Counted xP":"{:.2f}"}),
+    backup=res.squad.reserve_only
+    overview.loc[backup,"Status"]="Reserve only"
+    overview.loc[backup,"All-fixture xP"]=np.nan
+    st.dataframe(overview.style.format({"£m":"{:.1f}","All-fixture xP":"{:.2f}","Counted xP":"{:.2f}"},na_rep="—"),
                  width="stretch",hide_index=True,height=565)
-    st.caption("All-fixture xP is the sum if the player is always fielded. Counted xP includes only selected starts and doubles captain's score. Unused reserve slots are improved for depth where the search permits.")
+    st.caption("All-fixture xP is the sum if the player is always fielded; reserve-only keepers have no usable starting projection. Counted xP includes selected starts and doubles captain's score. Reserve-only keepers cannot start or captain.")
     st.subheader("Weekly plan")
     weekly=res.weekly.rename(columns={"gameweek":"GW","formation":"Formation","captain":"Captain","vice":"Vice captain",
                                      "xi_xp":"XI xP","captain_xp":"Captain bonus","total_xp":"Total xP"})
